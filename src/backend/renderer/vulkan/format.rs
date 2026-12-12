@@ -8,9 +8,13 @@
 
 use ash::vk;
 
-use crate::backend::{
-    allocator::{Fourcc, Modifier},
-    vulkan::PhysicalDevice,
+use super::VulkanError;
+use crate::{
+    backend::{
+        allocator::{Fourcc, Modifier},
+        vulkan::PhysicalDevice,
+    },
+    utils::{Buffer, Size},
 };
 
 /// Static mapping of a FourCC code to a Vulkan format.
@@ -60,12 +64,22 @@ pub(super) const KNOWN_FORMATS: &[FormatMapping] = &[
     fm(Fourcc::Rgb565, vk::Format::R5G6B5_UNORM_PACK16, false),
 ];
 
-/// Formats supported for memory (shm) imports.
+/// Candidates for memory and shm imports, subject to device support.
 pub(super) const MEM_FORMATS: &[Fourcc] = &[
     Fourcc::Abgr8888,
     Fourcc::Xbgr8888,
     Fourcc::Argb8888,
     Fourcc::Xrgb8888,
+    #[cfg(target_endian = "little")]
+    Fourcc::Abgr2101010,
+    #[cfg(target_endian = "little")]
+    Fourcc::Xbgr2101010,
+    #[cfg(target_endian = "little")]
+    Fourcc::Argb2101010,
+    #[cfg(target_endian = "little")]
+    Fourcc::Xrgb2101010,
+    Fourcc::Abgr16161616f,
+    Fourcc::Xbgr16161616f,
 ];
 
 pub(super) fn get_format_mapping(fourcc: Fourcc) -> Option<FormatMapping> {
@@ -91,12 +105,73 @@ pub(super) const fn bytes_per_pixel(fourcc: Fourcc) -> Option<usize> {
     }
 }
 
+/// Byte layout of a positive-sized image. The last row needs no trailing padding.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MemoryLayout {
+    pub format: Fourcc,
+    pub size: Size<i32, Buffer>,
+    pub bpp: usize,
+    pub stride: usize,
+    pub len: usize,
+}
+
+impl MemoryLayout {
+    pub fn new(format: Fourcc, size: Size<i32, Buffer>, stride: Option<usize>) -> Result<Self, VulkanError> {
+        let bpp = bytes_per_pixel(format).ok_or(VulkanError::UnsupportedFormat(format))?;
+        if size.w <= 0 || size.h <= 0 {
+            return Err(VulkanError::UnexpectedSize);
+        }
+        let row_bytes = (size.w as usize)
+            .checked_mul(bpp)
+            .ok_or(VulkanError::UnexpectedSize)?;
+        let stride = stride.unwrap_or(row_bytes);
+        if stride < row_bytes {
+            return Err(VulkanError::UnexpectedSize);
+        }
+        let len = stride
+            .checked_mul(size.h as usize - 1)
+            .and_then(|offset| offset.checked_add(row_bytes))
+            .filter(|len| *len <= isize::MAX as usize)
+            .ok_or(VulkanError::UnexpectedSize)?;
+        Ok(Self {
+            format,
+            size,
+            bpp,
+            stride,
+            len,
+        })
+    }
+}
+
+/// Copies and blits read the image's unused X bits, bypassing the sampled view's swizzle.
+pub(super) fn fill_opaque_alpha(format: Fourcc, data: &mut [u8]) {
+    match format {
+        Fourcc::Abgr16161616f => {
+            for pixel in data.chunks_exact_mut(8) {
+                pixel[6..].copy_from_slice(&0x3c00u16.to_le_bytes()); // binary16 1.0
+            }
+        }
+        Fourcc::Argb2101010 | Fourcc::Abgr2101010 => {
+            for pixel in data.chunks_exact_mut(4) {
+                pixel[3] |= 0xc0;
+            }
+        }
+        Fourcc::Argb8888 | Fourcc::Abgr8888 | Fourcc::Rgba8888 => {
+            for pixel in data.chunks_exact_mut(4) {
+                pixel[3] = 0xff;
+            }
+        }
+        _ => unreachable!("only alpha-bearing Vulkan formats need opaque alpha"),
+    }
+}
+
 /// Properties of one supported (format, modifier) pair.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ModifierInfo {
     pub modifier: Modifier,
     pub plane_count: u32,
     pub max_extent: vk::Extent2D,
+    pub features: vk::FormatFeatureFlags,
 }
 
 /// Device-specific properties of a supported format.
@@ -107,20 +182,24 @@ pub(super) struct FormatInfo {
     pub texture_modifiers: Vec<ModifierInfo>,
     /// Modifiers usable as a color attachment (dmabuf render target).
     pub render_modifiers: Vec<ModifierInfo>,
-    /// Maximum extent for optimally tiled sampled images, if supported.
+    pub optimal_features: vk::FormatFeatureFlags,
+    /// Maximum extent for sampled images with both transfer usages.
     pub optimal_max_extent: Option<vk::Extent2D>,
+    /// Limit for the temporary image used when converting a readback.
+    pub blit_dst_max_extent: Option<vk::Extent2D>,
     /// Whether optimally tiled images support color attachment usage.
     pub optimal_render: bool,
 }
 
 pub(super) const TEXTURE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::SAMPLED;
 pub(super) fn render_usage() -> vk::ImageUsageFlags {
-    vk::ImageUsageFlags::COLOR_ATTACHMENT
-        | vk::ImageUsageFlags::TRANSFER_SRC
-        | vk::ImageUsageFlags::TRANSFER_DST
+    vk::ImageUsageFlags::COLOR_ATTACHMENT | transfer_usage()
+}
+pub(super) fn transfer_usage() -> vk::ImageUsageFlags {
+    vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
 }
 pub(super) fn mem_texture_usage() -> vk::ImageUsageFlags {
-    vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST
+    vk::ImageUsageFlags::SAMPLED | transfer_usage()
 }
 pub(super) fn offscreen_usage() -> vk::ImageUsageFlags {
     render_usage() | vk::ImageUsageFlags::SAMPLED
@@ -129,7 +208,7 @@ pub(super) fn offscreen_usage() -> vk::ImageUsageFlags {
 const TEXTURE_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::SAMPLED_IMAGE;
 const RENDER_FEATURES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND;
 
-fn max_extent_for(
+pub(super) fn max_extent_for(
     phd: &PhysicalDevice,
     format: vk::Format,
     tiling: vk::ImageTiling,
@@ -200,6 +279,7 @@ pub(super) fn query_format_info(phd: &PhysicalDevice, mapping: FormatMapping) ->
                     modifier,
                     plane_count: props.drm_format_modifier_plane_count,
                     max_extent,
+                    features,
                 });
             }
         }
@@ -216,13 +296,18 @@ pub(super) fn query_format_info(phd: &PhysicalDevice, mapping: FormatMapping) ->
                     modifier,
                     plane_count: props.drm_format_modifier_plane_count,
                     max_extent,
+                    features,
                 });
             }
         }
     }
 
+    let mem_features = TEXTURE_FEATURES
+        | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR
+        | vk::FormatFeatureFlags::TRANSFER_SRC
+        | vk::FormatFeatureFlags::TRANSFER_DST;
     let optimal_max_extent = optimal_features
-        .contains(TEXTURE_FEATURES)
+        .contains(mem_features)
         .then(|| {
             max_extent_for(
                 phd,
@@ -233,6 +318,10 @@ pub(super) fn query_format_info(phd: &PhysicalDevice, mapping: FormatMapping) ->
             )
         })
         .flatten();
+    let blit_dst_max_extent = optimal_features
+        .contains(vk::FormatFeatureFlags::BLIT_DST)
+        .then(|| max_extent_for(phd, mapping.vk, vk::ImageTiling::OPTIMAL, transfer_usage(), None))
+        .flatten();
     let optimal_render = optimal_features.contains(RENDER_FEATURES)
         && max_extent_for(phd, mapping.vk, vk::ImageTiling::OPTIMAL, offscreen_usage(), None).is_some();
 
@@ -240,7 +329,9 @@ pub(super) fn query_format_info(phd: &PhysicalDevice, mapping: FormatMapping) ->
         mapping,
         texture_modifiers,
         render_modifiers,
+        optimal_features,
         optimal_max_extent,
+        blit_dst_max_extent,
         optimal_render,
     }
 }

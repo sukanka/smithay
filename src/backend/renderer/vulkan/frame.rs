@@ -568,7 +568,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
         let mut tex_mat = build_texture_mat(src, dest, tex_size, transform);
         if texture.0.y_inverted {
-            tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]) * tex_mat;
+            // UVs are normalized. Reflect about the center so v maps to 1 - v.
+            tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0]) * tex_mat;
         }
 
         // A custom texture program replaces the entire built-in draw path.

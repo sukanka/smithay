@@ -36,6 +36,8 @@ pub(super) struct InnerTexture {
     pub(super) size: Size<i32, BufferCoord>,
     pub(super) has_alpha: bool,
     pub(super) y_inverted: bool,
+    /// Transfer and blit source capabilities of this particular image.
+    pub(super) readback: vk::FormatFeatureFlags,
     /// Whether the image was imported from a dmabuf and is owned by a foreign queue.
     pub(super) dmabuf_imported: bool,
     /// Duplicated dmabuf plane fds for implicit sync interop, empty otherwise.
@@ -119,6 +121,7 @@ pub(super) struct RenderBuffer {
     pub(super) format: Fourcc,
     pub(super) vk_format: vk::Format,
     pub(super) size: Size<i32, BufferCoord>,
+    pub(super) readback: vk::FormatFeatureFlags,
     /// Duplicated dmabuf plane fds for implicit sync interop.
     pub(super) dmabuf_fds: Vec<OwnedFd>,
     /// Whether the image was transitioned away from `PREINITIALIZED` at least once.
@@ -230,8 +233,10 @@ pub struct VulkanTextureMapping {
     pub(super) buffer: vk::Buffer,
     pub(super) memory: vk::DeviceMemory,
     pub(super) ptr: *mut std::ffi::c_void,
-    pub(super) format: Fourcc,
-    pub(super) size: Size<i32, BufferCoord>,
+    pub(super) layout: super::format::MemoryLayout,
+    pub(super) flipped: bool,
+    /// Image copies bypass the view's alpha swizzle. Fix X to A exactly once before sharing bytes.
+    pub(super) opaque_alpha: Option<std::sync::Once>,
     /// Timeline point of the copy; mapping contents are valid once reached.
     pub(super) point: u64,
 }
@@ -251,20 +256,20 @@ impl Drop for VulkanTextureMapping {
 
 impl Texture for VulkanTextureMapping {
     fn width(&self) -> u32 {
-        self.size.w as u32
+        self.layout.size.w as u32
     }
 
     fn height(&self) -> u32 {
-        self.size.h as u32
+        self.layout.size.h as u32
     }
 
     fn format(&self) -> Option<Fourcc> {
-        Some(self.format)
+        Some(self.layout.format)
     }
 }
 
 impl TextureMapping for VulkanTextureMapping {
     fn flipped(&self) -> bool {
-        false
+        self.flipped
     }
 }
