@@ -203,6 +203,129 @@ fn vrr_changes_require_plane_test_without_a_modeset() {
     }
 }
 
+type TestPreparedFrame = PreparedFrame<
+    GbmAllocator<crate::backend::drm::DrmDeviceFd>,
+    GbmFramebufferExporter<crate::backend::drm::DrmDeviceFd>,
+>;
+
+fn prepared_frame(reset_pending: bool) -> TestPreparedFrame {
+    TestPreparedFrame {
+        frame: frame(None),
+        kind: PreparedFrameKind::for_render(reset_pending),
+        presentation_mode: PresentationMode::VSync,
+    }
+}
+
+#[test]
+fn vrr_update_submits_unchanged_primary_even_when_cursor_updates_are_skipped() {
+    let flags = FrameFlags::DEFAULT | FrameFlags::SKIP_CURSOR_ONLY_UPDATES;
+    for direct in [false, true] {
+        let mut primary = PlaneState::default();
+        // Both an undamaged swapchain and a reused scanout framebuffer set skip.
+        if direct {
+            primary.element_state = Some(PlaneElementState {
+                id: Id::new(),
+                commit: CommitCounter::default(),
+                z_index: 0,
+                cursor_size: None,
+                cursor_post_blend: false,
+            });
+        }
+        let mut next = prepared_frame(false);
+        next.frame
+            .planes
+            .push((drm::control::from_u32(1).unwrap(), primary));
+        assert!(next.is_empty());
+        assert!(next.kind.can_skip_cursor_only_updates(flags));
+
+        // The non-modesetting VRR path has no pending connector commit.
+        let mut reset_pending = false;
+        TestPreparedFrame::stage_vrr_update::<()>(false, Ok(true), &mut reset_pending, &mut None, &mut None)
+            .unwrap();
+        next.kind = PreparedFrameKind::for_render(reset_pending);
+        assert!(!next.is_empty());
+        assert!(!next.kind.can_skip_cursor_only_updates(flags));
+    }
+}
+
+#[test]
+fn vrr_update_preserves_pending_reset_and_promotes_unsubmitted_frames() {
+    for previous in [false, true] {
+        let mut reset_pending = false;
+        let mut queued = Some(QueuedFrame {
+            prepared_frame: prepared_frame(false),
+            user_data: 42,
+        });
+        let mut next = Some(prepared_frame(false));
+        for changed in [false, true] {
+            let mut stage = |previous, staged| {
+                TestPreparedFrame::stage_vrr_update(
+                    previous,
+                    staged,
+                    &mut reset_pending,
+                    &mut queued,
+                    &mut next,
+                )
+            };
+            let effective = previous ^ changed;
+            stage(previous, Ok(effective)).unwrap();
+            stage(effective, Ok(effective)).unwrap();
+            assert!(matches!(
+                stage(effective, Err(DrmError::DeviceInactive)),
+                Err(DrmError::DeviceInactive)
+            ));
+            assert_eq!(reset_pending, changed);
+            let expected = PreparedFrameKind::for_render(changed);
+            assert_eq!(queued.as_ref().unwrap().prepared_frame.kind, expected);
+            assert_eq!(next.as_ref().unwrap().kind, expected);
+        }
+        assert_eq!(queued.unwrap().user_data, 42);
+    }
+}
+
+#[test]
+fn vrr_update_survives_queueing_until_the_real_flip_succeeds() {
+    let mut reset_pending = false;
+    let mut current = frame(None);
+    let mut vrr = false;
+    for delayed in [false, true] {
+        for retry in [false, true] {
+            let mut pending = delayed.then(|| {
+                frame(Some(FramePresentationState {
+                    mode: PresentationMode::VSync,
+                    vrr,
+                }))
+            });
+            let mut queued = None;
+            TestPreparedFrame::stage_vrr_update(vrr, Ok(!vrr), &mut reset_pending, &mut queued, &mut None)
+                .unwrap();
+            vrr = !vrr;
+            queued = Some(QueuedFrame {
+                prepared_frame: prepared_frame(reset_pending),
+                user_data: (),
+            });
+            if let Some(mut old) = pending.take() {
+                // frame_submitted hands off the previous flip before submitting the queue.
+                std::mem::swap(&mut old, &mut current);
+                assert_ne!(current.presentation_state.unwrap().vrr, vrr);
+            }
+            let mut next = queued.take().unwrap().prepared_frame;
+            assert!(!next.is_empty());
+            assert!(reset_pending);
+            if retry {
+                // A rejected flip drops its frame. The next idle render must still submit.
+                drop(next);
+                next = prepared_frame(reset_pending);
+                assert!(!next.is_empty());
+            }
+            next.submitted(&mut reset_pending, PresentationMode::VSync, vrr);
+            assert_eq!(next.frame.presentation_state.unwrap().vrr, vrr);
+            assert!(!reset_pending);
+            assert!(prepared_frame(reset_pending).is_empty());
+        }
+    }
+}
+
 #[test]
 fn invalidated_presentation_state_cannot_reuse_plane_test() {
     let state = FramePresentationState {

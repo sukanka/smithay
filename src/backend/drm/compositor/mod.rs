@@ -1342,6 +1342,16 @@ enum PreparedFrameKind {
     Partial,
 }
 
+impl PreparedFrameKind {
+    fn for_render(full_update: bool) -> Self {
+        if full_update { Self::Full } else { Self::Partial }
+    }
+
+    fn can_skip_cursor_only_updates(self, flags: FrameFlags) -> bool {
+        self == Self::Partial && flags.contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES)
+    }
+}
+
 struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
     frame: CompositorFrameState<A, F>,
     kind: PreparedFrameKind,
@@ -1349,6 +1359,38 @@ struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer
 }
 
 impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame<A, F> {
+    fn stage_vrr_update<U>(
+        previous: bool,
+        staged: Result<bool, DrmError>,
+        reset_pending: &mut bool,
+        queued: &mut Option<QueuedFrame<A, F, U>>,
+        next: &mut Option<Self>,
+    ) -> Result<(), DrmError> {
+        if previous == staged? {
+            return Ok(());
+        }
+
+        // A non-modesetting TEST_ONLY can update both software states, leaving
+        // commit_pending() false. Only a real flip writes VRR_ENABLED to the CRTC.
+        *reset_pending = true;
+        // Already prepared frames use the new CRTC state at submission time too.
+        // Keep the frame waiting for vblank intact, as it has already been submitted.
+        if let Some(queued) = queued {
+            queued.prepared_frame.kind = PreparedFrameKind::Full;
+        }
+        if let Some(next) = next {
+            next.kind = PreparedFrameKind::Full;
+        }
+        Ok(())
+    }
+
+    fn submitted(&mut self, reset_pending: &mut bool, mode: PresentationMode, vrr: bool) {
+        if self.kind == PreparedFrameKind::Full {
+            *reset_pending = false;
+        }
+        self.frame.presentation_state = Some(FramePresentationState { mode, vrr });
+    }
+
     #[inline]
     fn is_empty(&self) -> bool {
         // It can happen that we have no changes, but there is a pending commit or
@@ -2266,10 +2308,9 @@ where
         // any already acquired slot back to the swapchain
         std::mem::drop(self.next_frame.take());
 
-        // If a commit is pending we may still be able to just use a previous
-        // state, but we want to queue a frame so we just fake the damage to
-        // make sure queue_frame won't be skipped because of no damage
-        let allow_partial_update = !self.reset_pending && !self.surface.commit_pending();
+        // A full update can submit the previous framebuffer even without pixel damage.
+        let kind = PreparedFrameKind::for_render(self.reset_pending || self.surface.commit_pending());
+        let allow_partial_update = kind == PreparedFrameKind::Partial;
 
         let (current_size, output_scale, output_transform) = (&self.output_mode_source)
             .try_into()
@@ -3031,8 +3072,7 @@ where
         };
 
         // if the update only contains a cursor position update, skip it for vrr
-        if frame_flags.contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES)
-            && allow_partial_update
+        if kind.can_skip_cursor_only_updates(frame_flags)
             && next_frame_state.planes.iter().all(|(plane, state)| {
                 state.skip
                     || (self.planes.cursor.iter().any(|p| *plane == p.handle)
@@ -3091,11 +3131,7 @@ where
         };
 
         let next_frame = PreparedFrame {
-            kind: if allow_partial_update {
-                PreparedFrameKind::Partial
-            } else {
-                PreparedFrameKind::Full
-            },
+            kind,
             frame: next_frame_state,
             presentation_mode,
         };
@@ -3238,15 +3274,11 @@ where
             .commit(&self.surface, self.supports_fencing, false)
             .map(|_| PresentationMode::VSync);
 
-        let res = self.handle_flip(&prepared_frame, flip);
+        let res = self.handle_flip(&mut prepared_frame, flip);
 
         if res.is_ok() {
             self.queued_frame = None;
             self.pending_frame = None;
-            prepared_frame.frame.presentation_state = Some(FramePresentationState {
-                mode: PresentationMode::VSync,
-                vrr: self.surface.vrr_enabled(),
-            });
             self.current_frame = prepared_frame.frame;
             self.update_post_blend_draining();
         }
@@ -3352,13 +3384,9 @@ where
             }
         };
 
-        let res = self.handle_flip(&prepared_frame, flip);
+        let res = self.handle_flip(&mut prepared_frame, flip);
 
         if let Ok(presentation_mode) = res {
-            prepared_frame.frame.presentation_state = Some(FramePresentationState {
-                mode: presentation_mode,
-                vrr: self.surface.vrr_enabled(),
-            });
             self.pending_frame = Some(PendingFrame {
                 frame: prepared_frame.frame,
                 user_data,
@@ -3371,15 +3399,11 @@ where
 
     fn handle_flip(
         &mut self,
-        prepared_frame: &PreparedFrame<A, F>,
+        prepared_frame: &mut PreparedFrame<A, F>,
         flip: Result<PresentationMode, crate::backend::drm::error::Error>,
     ) -> FrameResult<PresentationMode, A, F> {
         match flip {
-            Ok(_) => {
-                if prepared_frame.kind == PreparedFrameKind::Full {
-                    self.reset_pending = false;
-                }
-            }
+            Ok(mode) => prepared_frame.submitted(&mut self.reset_pending, mode, self.surface.vrr_enabled()),
             Err(crate::backend::drm::error::Error::Access(ref access))
                 if access.source.kind() == ErrorKind::InvalidInput =>
             {
@@ -3564,11 +3588,20 @@ where
 
     /// Tries to set variable refresh rate (VRR) for the next frame.
     ///
-    /// Doing so might cause the next frame to trigger a modeset.
-    /// Check [`DrmCompositor::vrr_supported`], which indicates if VRR can be
-    /// used without a modeset on the attached connectors.
+    /// After a change, schedule a redraw even on an idle output. The compositor will
+    /// return a non-empty frame until a full update succeeds, even without damage.
+    /// The update may require a modeset. See [`Self::vrr_supported`].
     pub fn use_vrr(&mut self, vrr: bool) -> FrameResult<(), A, F> {
-        self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
+        let previous = self.surface.vrr_enabled();
+        let staged = self.surface.use_vrr(vrr).map(|()| self.surface.vrr_enabled());
+        PreparedFrame::stage_vrr_update(
+            previous,
+            staged,
+            &mut self.reset_pending,
+            &mut self.queued_frame,
+            &mut self.next_frame,
+        )
+        .map_err(FrameError::DrmError)
     }
 
     /// Returns the colorspaces supported by the given connector's `Colorspace` property.
