@@ -864,6 +864,25 @@ impl<'render, 'target, R: GraphicsApi, T: GraphicsApi> MultiRenderer<'render, 't
     }
 }
 
+impl<A: GraphicsApi> MultiRenderer<'_, '_, A, A> {
+    /// Bind an intermediate on the render device, even when the output is on a different GPU.
+    /// The frame still imports and synchronizes multi-GPU textures, but skips the output copy.
+    pub fn bind_on_render_device<'a, B>(
+        &mut self,
+        buffer: &'a mut B,
+    ) -> Result<MultiFramebuffer<'a, A>, Error<A, A>>
+    where
+        <A::Device as ApiDevice>::Renderer: Bind<B>,
+    {
+        self.render
+            .renderer_mut()
+            .bind(buffer)
+            .map(MultiFramebufferInternal::Render)
+            .map(MultiFramebuffer)
+            .map_err(Error::Render)
+    }
+}
+
 /// A Framebuffer of a [`MultiRenderer`].
 pub struct MultiFramebuffer<'buffer, T: GraphicsApi>(MultiFramebufferInternal<'buffer, T>);
 enum MultiFramebufferInternal<'buffer, T: GraphicsApi> {
@@ -1245,7 +1264,8 @@ where
     where
         'buffer: 'frame,
     {
-        let target_state = if let Some(target) = self.target.as_mut() {
+        let copy_to_target = matches!(framebuffer.0, MultiFramebufferInternal::Target(_));
+        let target_state = if let Some(target) = self.target.as_mut().filter(|_| copy_to_target) {
             let buffer_size = size.to_logical(1).to_buffer(1, Transform::Normal);
 
             target.cached_buffer.select(LayoutKey {
@@ -1349,7 +1369,7 @@ where
         let mut new_framebuffer = None;
         let frame = match &mut framebuffer.0 {
             MultiFramebufferInternal::Render(framebuffer) => {
-                // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+                // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
                 let framebuffer = unsafe {
                     std::mem::transmute::<
                         &mut <<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'buffer>,
@@ -3607,7 +3627,7 @@ where
                     .map_err(Error::Target)
             }
             MultiFramebufferInternal::Render(fb) => {
-                // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+                // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
                 let fb = unsafe {
                     std::mem::transmute::<
                         &<<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
@@ -3714,7 +3734,7 @@ where
             let MultiFramebufferInternal::Render(to_fb) = &mut to.0 else {
                 unreachable!()
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let to_fb = unsafe {
                 std::mem::transmute::<
                     &mut <<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
@@ -3753,7 +3773,7 @@ where
             let MultiFramebufferInternal::Render(from_fb) = &from.0 else {
                 unreachable!()
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let from_fb = unsafe {
                 std::mem::transmute::<
                     &<<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
@@ -3812,14 +3832,14 @@ where
             let MultiFramebufferInternal::Render(to_fb) = &mut to.0 else {
                 unreachable!()
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let from_fb = unsafe {
                 std::mem::transmute::<
                     &<<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
                     &<<R::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
                 >(from_fb)
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let to_fb = unsafe {
                 std::mem::transmute::<
                     &mut <<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
