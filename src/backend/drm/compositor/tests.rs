@@ -97,6 +97,46 @@ fn primary_failure_cache_keeps_scanout_failure_presentation_mode() {
 }
 
 #[test]
+fn forgetting_failed_planes_retries_all_instances_without_losing_imports() {
+    let (_display, _socket, frame) = placeholder_frame();
+    let config = frame.planes[0].1.config.as_ref().unwrap();
+    let ScanoutBuffer::Wayland(buffer) = &config.buffer.buffer else {
+        unreachable!()
+    };
+    let key = buffer_key(buffer, false);
+    let states = || {
+        let mut fb_cache = ElementFramebufferCache::default();
+        fb_cache.insert(key.clone(), Ok(config.buffer.fb.clone()));
+        let instances = [1., 0.5]
+            .into_iter()
+            .map(|alpha| ElementInstanceState {
+                properties: PlaneProperties {
+                    alpha,
+                    ..config.properties
+                },
+                active_planes: PlanesSnapshot::default(),
+                failed_planes: FailedPlanes {
+                    primary: Some(PrimaryPlaneFailure::Scanout),
+                    overlay_bitmask: 0b101,
+                },
+            })
+            .collect();
+        IndexMap::from([(Id::new(), ElementState { instances, fb_cache })])
+    };
+    let mut current = states();
+    let mut previous = states();
+    ElementState::forget_failed_planes(&mut current, &mut previous);
+    for map in [current, previous] {
+        let state = &map[0];
+        assert_eq!(state.instances.len(), 2);
+        for instance in &state.instances {
+            assert_eq!(instance.failed_planes, FailedPlanes::default());
+        }
+        assert_eq!(state.fb_cache.get(&key).unwrap().unwrap(), &config.buffer.fb);
+    }
+}
+
+#[test]
 fn overlay_failure_preserves_primary_content_when_restoring_composition() {
     use crate::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
     let primary_buffer = SolidColorBuffer::new((800, 600), [0., 1., 0., 1.]);

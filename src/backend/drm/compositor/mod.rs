@@ -460,6 +460,17 @@ struct ElementState<B: Framebuffer> {
     fb_cache: ElementFramebufferCache<B>,
 }
 
+impl<B: Framebuffer> ElementState<B> {
+    fn forget_failed_planes(current: &mut IndexMap<Id, Self>, previous: &mut IndexMap<Id, Self>) {
+        // An interrupted render can leave the last frame in either map.
+        for state in current.values_mut().chain(previous.values_mut()) {
+            for instance in &mut state.instances {
+                instance.failed_planes = Default::default();
+            }
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ElementFramebufferCache<B>
 where
@@ -3304,6 +3315,7 @@ where
     pub fn reset_state(&mut self) -> Result<(), DrmError> {
         self.plane_damage_cache.get_mut().clear();
         self.retained_framebuffers.entries.clear();
+        self.forget_failed_planes();
         // Re-reading hardware state can fail partway through (for example after a VT switch).
         // In that case the old frame must still not authorize skipping the next plane test.
         self.reset_pending = true;
@@ -3882,15 +3894,7 @@ where
     /// Cached failures bypass plane tests even on a full update. Invalidate them when
     /// the output state or color transforms change independently of plane properties.
     fn forget_failed_planes(&mut self) {
-        for state in self
-            .element_states
-            .values_mut()
-            .chain(self.previous_element_states.values_mut())
-        {
-            for instance in &mut state.instances {
-                instance.failed_planes = Default::default();
-            }
-        }
+        ElementState::forget_failed_planes(&mut self.element_states, &mut self.previous_element_states);
     }
 
     /// Adds the CRTC gamma LUT reset to a primary plane pipeline while the compositor owns the
@@ -5569,6 +5573,7 @@ where
         self.surface.clear()?;
         self.plane_damage_cache.get_mut().clear();
         self.retained_framebuffers.entries.clear();
+        self.forget_failed_planes();
 
         self.current_frame
             .planes
