@@ -298,10 +298,11 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     {
         let buffer = data.buffer()?.clone();
 
-        let texture = if let Ok(spb) = crate::wayland::single_pixel_buffer::get_single_pixel_buffer(&buffer) {
-            WaylandSurfaceTexture::SolidColor(Color32F::from(spb.rgba32f()))
+        let texture = if let Some(texture) = data.texture(renderer.context_id()) {
+            WaylandSurfaceTexture::Texture(texture.clone())
         } else {
-            WaylandSurfaceTexture::Texture(data.texture(renderer.context_id())?.clone())
+            let spb = crate::wayland::single_pixel_buffer::get_single_pixel_buffer(&buffer).ok()?;
+            WaylandSurfaceTexture::SolidColor(Color32F::from(spb.rgba32f()))
         };
 
         Some(Self {

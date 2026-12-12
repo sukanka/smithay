@@ -418,6 +418,52 @@ impl RendererSurfaceState {
         self.textures.get(&id.erased()).and_then(|e| e.downcast_ref())
     }
 
+    /// Cache a single-pixel buffer as a texture when its color needs a texture shader.
+    /// The normal solid-color shortcut assumes the compositor's own color space.
+    pub fn import_single_pixel<R: crate::backend::renderer::ImportMem>(
+        &mut self,
+        renderer: &mut R,
+    ) -> Result<(), R::Error>
+    where
+        R::TextureId: 'static,
+    {
+        use crate::backend::allocator::Fourcc;
+        use crate::wayland::single_pixel_buffer::get_single_pixel_buffer;
+
+        let Some(pixel) = self.buffer.as_ref().and_then(|b| get_single_pixel_buffer(b).ok()) else {
+            return Ok(());
+        };
+        let Entry::Vacant(entry) = self.textures.entry(renderer.context_id().erased()) else {
+            return Ok(());
+        };
+        let size = (1, 1).into();
+        let texture = if renderer
+            .mem_formats()
+            .any(|format| format == Fourcc::Abgr16161616f)
+        {
+            let data = pixel.rgba32f().map(|v| {
+                // The protocol only represents [0, 1]. Round to binary16, including
+                // subnormals (their step is 2^-24), without a float16 dependency.
+                if v < 1. / 16384. {
+                    (v * 16777216.).round_ties_even() as u16
+                } else {
+                    let bits = v.to_bits() - (112 << 23);
+                    ((bits + 0xfff + ((bits >> 13) & 1)) >> 13) as u16
+                }
+            });
+            renderer.import_memory(
+                data.map(u16::to_ne_bytes).as_flattened(),
+                Fourcc::Abgr16161616f,
+                size,
+                false,
+            )?
+        } else {
+            renderer.import_memory(&pixel.rgba8888(), Fourcc::Abgr8888, size, false)?
+        };
+        entry.insert(Box::new(texture));
+        Ok(())
+    }
+
     /// Gets the opaque regions of this surface
     pub fn opaque_regions(&self) -> Option<&[Rectangle<i32, Logical>]> {
         // If the surface is unmapped there can be no opaque regions
