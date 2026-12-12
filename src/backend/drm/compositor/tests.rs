@@ -268,8 +268,9 @@ fn vrr_update_preserves_pending_reset_and_promotes_unsubmitted_frames() {
                 )
             };
             let effective = previous ^ changed;
-            stage(previous, Ok(effective)).unwrap();
-            stage(effective, Ok(effective)).unwrap();
+            // Only a change invalidates failed planes, even when a full update is pending.
+            assert_eq!(stage(previous, Ok(effective)).unwrap(), changed);
+            assert!(!stage(effective, Ok(effective)).unwrap());
             assert!(matches!(
                 stage(effective, Err(DrmError::DeviceInactive)),
                 Err(DrmError::DeviceInactive)

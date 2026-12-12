@@ -1389,9 +1389,9 @@ impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame
         reset_pending: &mut bool,
         queued: &mut Option<QueuedFrame<A, F, U>>,
         next: &mut Option<Self>,
-    ) -> Result<(), DrmError> {
+    ) -> Result<bool, DrmError> {
         if previous == staged? {
-            return Ok(());
+            return Ok(false);
         }
 
         // A non-modesetting TEST_ONLY can update both software states, leaving
@@ -1405,7 +1405,7 @@ impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame
         if let Some(next) = next {
             next.kind = PreparedFrameKind::Full;
         }
-        Ok(())
+        Ok(true)
     }
 
     fn submitted(&mut self, reset_pending: &mut bool, mode: PresentationMode, vrr: bool) {
@@ -3603,14 +3603,18 @@ where
     pub fn use_vrr(&mut self, vrr: bool) -> FrameResult<(), A, F> {
         let previous = self.surface.vrr_enabled();
         let staged = self.surface.use_vrr(vrr).map(|()| self.surface.vrr_enabled());
-        PreparedFrame::stage_vrr_update(
+        let changed = PreparedFrame::stage_vrr_update(
             previous,
             staged,
             &mut self.reset_pending,
             &mut self.queued_frame,
             &mut self.next_frame,
         )
-        .map_err(FrameError::DrmError)
+        .map_err(FrameError::DrmError)?;
+        if changed {
+            self.forget_failed_planes();
+        }
+        Ok(())
     }
 
     /// Returns the colorspaces supported by the given connector's `Colorspace` property.
@@ -3875,8 +3879,8 @@ where
         Some((lut?, size?))
     }
 
-    /// Previously recorded scan-out failures may have been transform-related; forget them so
-    /// planes are re-tested.
+    /// Cached failures bypass plane tests even on a full update. Invalidate them when
+    /// the output state or color transforms change independently of plane properties.
     fn forget_failed_planes(&mut self) {
         for state in self
             .element_states
