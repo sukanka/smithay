@@ -66,6 +66,33 @@ vec3 niri_pq_eotf(vec3 pq) {
     return pow(n / d, vec3(1.0 / pq_m1));
 }
 
+float niri_luminance(vec3 rgb) {
+    return dot(rgb, vec3(0.2627, 0.6780, 0.0593));
+}
+
+// Intersect the line to D65 gray with the target RGB cube. Both spaces share
+// the gray axis, so the same chroma scale applies to the BT.2020 signal.
+vec3 niri_limit_gamut(vec3 rgb, vec3 target, float gray) {
+    float lo = min(target.r, min(target.g, target.b));
+    float hi = max(target.r, max(target.g, target.b));
+    if (lo >= 0.0 && hi <= niri_tm_out_scale)
+        return rgb;
+
+    if (gray <= 0.0 || gray >= niri_tm_out_scale)
+        return vec3(max(gray, 0.0));
+    float s = 1.0;
+    if (hi > niri_tm_out_scale)
+        s = (niri_tm_out_scale - gray) / (hi - gray);
+    if (lo < 0.0) {
+        float lower = gray / (gray - lo);
+        // Equivalent to mixing with gray, but gives an exact zero on the
+        // BT.2020 cube face where PQ would amplify cancellation error.
+        if (lower <= s)
+            return (rgb - lo) * lower;
+    }
+    return mix(vec3(gray), rgb, s);
+}
+
 // Modified Reinhard on ICtCp intensity, in linear BT.2020 (1.0 = 10,000 cd/m²).
 vec3 niri_tonemap_apply(vec3 lin) {
     if (niri_tonemap < 0.5)
@@ -85,11 +112,19 @@ vec3 niri_tonemap_apply(vec3 lin) {
     float intensity = 0.5 * (lms.x + lms.y);
     float relative = niri_pq_eotf(vec3(intensity)).x / niri_tm_ref_scale;
     relative *= (1.0 + relative * niri_tm_v) / (1.0 + relative);
-    float mapped = niri_pq_encode_extended(vec3(relative * niri_tm_ref_scale)).x;
+    float mapped_linear = relative * niri_tm_ref_scale;
+    float mapped = niri_pq_encode_extended(vec3(mapped_linear)).x;
     // The I column of the inverse ICtCp matrix is (1, 1, 1). Adding the same
     // delta to L'M'S' changes only intensity and preserves both chroma axes.
     lin = from_lms * niri_pq_eotf(lms + (mapped - intensity));
-    return clamp(lin, vec3(0.0), vec3(niri_tm_out_scale));
+
+    // Desaturate at constant Y. For bright greens Y can exceed the peak even
+    // while I still has detail. Reserve half of I's remaining headroom on the
+    // gray axis so those highlights approach white gradually.
+    float gray = min(niri_luminance(lin), 0.5 * (mapped_linear + niri_tm_out_scale));
+    lin = niri_limit_gamut(lin, lin, gray);
+    // Guard against roundoff at the cube faces and input above its declared peak.
+    return clamp(lin, 0.0, niri_tm_out_scale);
 }
 
 // BT.2100 inverse HLG OETF, returning scene-linear light in the source gamut.
@@ -110,7 +145,7 @@ vec3 niri_hdr_linear(vec3 rgb) {
     if (niri_hlg_scale > 0.0) {
         // BT.2100 reference OOTF. A single scene luminance gain preserves hue.
         // Gamma 1.2 gives 203 cd/m² at 75% on the 1000 cd/m² reference display.
-        float y = dot(lin, vec3(0.2627, 0.6780, 0.0593));
+        float y = niri_luminance(lin);
         lin *= niri_hlg_scale * pow(max(y, 0.0), 0.2);
     }
     float gain = niri_hdr_ref_scale > 0.0 ? niri_hdr_ref_scale : 1.0;
@@ -134,34 +169,14 @@ vec3 niri_to_hdr(vec3 lin) {
     return niri_linear_target > 0.5 ? lin * 100.0 : niri_pq_inv_eotf(lin);
 }
 
-// Both spaces share D65. Find the intersection with the target RGB cube
-// along the constant-luminance line to gray, keeping the signal in BT.2020.
-vec3 niri_limit_gamut(vec3 rgb) {
-    vec3 target = niri_gamut * rgb;
-    float lo = min(target.r, min(target.g, target.b));
-    float hi = max(target.r, max(target.g, target.b));
-    if (lo >= 0.0 && hi <= niri_tm_out_scale)
-        return rgb;
-
-    float y = dot(rgb, vec3(0.2627, 0.6780, 0.0593));
-    // If even gray exceeds the target, preserve Y for the final PQ encode.
-    if (y <= 0.0 || y >= niri_tm_out_scale)
-        return vec3(y);
-    float s = 1.0;
-    if (lo < 0.0)
-        s = y / (y - lo);
-    if (hi > niri_tm_out_scale)
-        s = min(s, (niri_tm_out_scale - y) / (hi - y));
-    return mix(vec3(y), rgb, s);
-}
-
 // Premultiplied in, premultiplied out.
 vec4 niri_blend(vec4 color) {
     // The composed primary plane is opaque over black. Its RGB already includes coverage.
     if (niri_encode_pq > 0.5) {
         vec3 lin = color.rgb * 0.01;
+        // Preserve scene Y here even when gray exceeds the display peak.
         if (niri_use_gamut > 0.5)
-            lin = niri_limit_gamut(lin);
+            lin = niri_limit_gamut(lin, niri_gamut * lin, niri_luminance(lin));
         return vec4(niri_pq_inv_eotf(lin), 1.0);
     }
     if (niri_hdr_to_sdr > 0.5)
