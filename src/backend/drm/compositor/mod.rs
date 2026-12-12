@@ -751,6 +751,30 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
             .find_map(|(p, state)| if *p == handle { Some(state) } else { None })
     }
 
+    fn rendered_primary(&self, primary: plane::Handle) -> Option<&Slot<B>> {
+        let state = self.plane_state(primary)?;
+        if state.skip {
+            return None;
+        }
+        match &state.buffer()?.buffer {
+            ScanoutBuffer::Swapchain(slot) => Some(slot),
+            _ => None,
+        }
+    }
+
+    fn finish_swapchain_flip<A: Allocator<Buffer = B>>(
+        &self,
+        primary: plane::Handle,
+        swapchain: &mut Swapchain<A>,
+        result: &Result<PresentationMode, DrmError>,
+    ) {
+        // The damage tracker and buffer ages advanced when this frame was drawn and
+        // queued. An age-one retry with no new damage would reuse the old framebuffer.
+        if result.is_err() && self.rendered_primary(primary).is_some() {
+            swapchain.reset_buffer_ages();
+        }
+    }
+
     #[inline]
     fn plane_properties(&self, handle: plane::Handle) -> Option<&PlaneProperties> {
         self.plane_state(handle)
@@ -3182,17 +3206,8 @@ where
             return Err(FrameErrorType::<A, F>::EmptyFrame);
         }
 
-        if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
-            if !plane_state.skip {
-                let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-                    ScanoutBuffer::Swapchain(slot) => Some(slot),
-                    _ => None,
-                });
-
-                if let Some(slot) = slot {
-                    self.swapchain.submitted(slot);
-                }
-            }
+        if let Some(slot) = prepared_frame.frame.rendered_primary(self.surface.plane()) {
+            self.swapchain.submitted(slot);
         }
 
         self.queued_frame = Some(QueuedFrame {
@@ -3256,17 +3271,8 @@ where
             return Err(FrameErrorType::<A, F>::EmptyFrame);
         }
 
-        if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
-            if !plane_state.skip {
-                let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-                    ScanoutBuffer::Swapchain(slot) => Some(slot),
-                    _ => None,
-                });
-
-                if let Some(slot) = slot {
-                    self.swapchain.submitted(slot);
-                }
-            }
+        if let Some(slot) = prepared_frame.frame.rendered_primary(self.surface.plane()) {
+            self.swapchain.submitted(slot);
         }
 
         let flip = prepared_frame
@@ -3402,6 +3408,9 @@ where
         prepared_frame: &mut PreparedFrame<A, F>,
         flip: Result<PresentationMode, crate::backend::drm::error::Error>,
     ) -> FrameResult<PresentationMode, A, F> {
+        prepared_frame
+            .frame
+            .finish_swapchain_flip(self.surface.plane(), &mut self.swapchain, &flip);
         match flip {
             Ok(mode) => prepared_frame.submitted(&mut self.reset_pending, mode, self.surface.vrr_enabled()),
             Err(crate::backend::drm::error::Error::Access(ref access))

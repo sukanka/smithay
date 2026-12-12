@@ -666,6 +666,148 @@ fn placeholder_frame() -> (
     (display, socket, frame)
 }
 
+struct TestAllocator;
+
+impl Allocator for TestAllocator {
+    type Buffer = Dmabuf;
+    type Error = rustix::io::Errno;
+
+    fn create_buffer(
+        &mut self,
+        width: u32,
+        height: u32,
+        fourcc: DrmFourcc,
+        modifiers: &[DrmModifier],
+    ) -> Result<Dmabuf, Self::Error> {
+        use crate::backend::allocator::dmabuf::DmabufFlags;
+        use rustix::fs::{MemfdFlags, memfd_create};
+
+        let mut buffer = Dmabuf::builder(
+            (width as i32, height as i32),
+            fourcc,
+            modifiers[0],
+            DmabufFlags::empty(),
+        );
+        buffer.add_plane(memfd_create("test-swapchain", MemfdFlags::CLOEXEC)?, 0, width * 4);
+        Ok(buffer.build().unwrap())
+    }
+}
+
+fn test_swapchain() -> Swapchain<TestAllocator> {
+    Swapchain::new(
+        TestAllocator,
+        800,
+        600,
+        DrmFourcc::Xrgb8888,
+        vec![DrmModifier::Linear],
+    )
+}
+
+fn set_composited_primary(
+    frame: &mut FrameState<Dmabuf, TestFramebuffer>,
+    slot: Slot<Dmabuf>,
+) -> plane::Handle {
+    let (handle, state) = &mut frame.planes[0];
+    state.element_state = None;
+    state.config.as_mut().unwrap().buffer.buffer = ScanoutBuffer::Swapchain(Arc::new(slot));
+    *handle
+}
+
+fn busy_flip() -> Result<PresentationMode, DrmError> {
+    Err(DrmError::Access(AccessError {
+        errmsg: "page flip busy",
+        dev: None,
+        source: std::io::Error::from_raw_os_error(libc::EBUSY),
+    }))
+}
+
+#[test]
+fn failed_composited_flip_repaints_the_static_scene_instead_of_reusing_the_old_primary() {
+    use crate::backend::renderer::element::solid::{SolidColorBuffer, SolidColorRenderElement};
+
+    let mut swapchain = test_swapchain();
+    let mut tracker = OutputDamageTracker::new((800, 600), 1., Transform::Normal);
+    let mut scene = SolidColorBuffer::new((800, 600), [1., 0., 0., 1.]);
+    let elements = |scene: &SolidColorBuffer| {
+        [SolidColorRenderElement::from_buffer(
+            scene,
+            (0, 0),
+            1.,
+            1.,
+            Kind::Unspecified,
+        )]
+    };
+
+    // A stays on screen while the damage tracker advances to B.
+    let a = swapchain.acquire().unwrap().unwrap();
+    assert!(
+        tracker
+            .damage_output(a.age().into(), &elements(&scene))
+            .unwrap()
+            .0
+            .is_some()
+    );
+    swapchain.submitted(&a);
+    scene.set_color([0., 1., 0., 1.]);
+    let b = swapchain.acquire().unwrap().unwrap();
+    let green = elements(&scene);
+    assert!(tracker.damage_output(b.age().into(), &green).unwrap().0.is_some());
+    let (_display, _socket, mut failed) = placeholder_frame();
+    let primary = set_composited_primary(&mut failed, b);
+    let rendered = failed.rendered_primary(primary).unwrap();
+    swapchain.submitted(rendered);
+    assert_eq!(rendered.age(), 1);
+    assert_eq!(a.age(), 2);
+    // Without recovery B would be the first free slot and the tracker would skip it.
+    let (unchanged, _) = tracker.damage_output(rendered.age().into(), &green).unwrap();
+    assert!(unchanged.is_none());
+
+    failed.finish_swapchain_flip(primary, &mut swapchain, &busy_flip());
+    drop(failed);
+
+    let retry = swapchain.acquire().unwrap().unwrap();
+    assert_eq!(retry.age(), 0);
+    let (damage, _) = tracker.damage_output(retry.age().into(), &green).unwrap();
+    assert_eq!(
+        damage.map(Vec::as_slice),
+        Some([Rectangle::from_size((800, 600).into())].as_slice()),
+        "no damage would substitute the still-displayed red A for the failed green B"
+    );
+}
+
+#[test]
+fn direct_skipped_and_successfully_retried_flips_preserve_buffer_ages() {
+    let mut swapchain = test_swapchain();
+    let slot = swapchain.acquire().unwrap().unwrap();
+    swapchain.submitted(&slot);
+    drop(slot);
+
+    let (_display, _socket, mut frame) = placeholder_frame();
+    let primary = frame.planes[0].0;
+    frame.finish_swapchain_flip(primary, &mut swapchain, &busy_flip());
+    let slot = swapchain.acquire().unwrap().unwrap();
+    assert_eq!(slot.age(), 1, "direct scanout did not render a swapchain buffer");
+
+    set_composited_primary(&mut frame, slot);
+    frame.planes[0].1.skip = true;
+    frame.finish_swapchain_flip(primary, &mut swapchain, &busy_flip());
+    drop(frame);
+
+    let slot = swapchain.acquire().unwrap().unwrap();
+    assert_eq!(slot.age(), 1, "a skipped primary reused the displayed buffer");
+    let (_display, _socket, mut frame) = placeholder_frame();
+    let primary = set_composited_primary(&mut frame, slot);
+    swapchain.submitted(frame.rendered_primary(primary).unwrap());
+    frame.async_flip_failed = true;
+    frame.finish_swapchain_flip(primary, &mut swapchain, &Ok(PresentationMode::VSync));
+    drop(frame);
+    assert_eq!(
+        swapchain.acquire().unwrap().unwrap().age(),
+        1,
+        "VSync retry succeeded"
+    );
+}
+
 #[test]
 fn replacing_placeholder_retests_the_complete_plane_combination() {
     let (_display, _socket, mut next) = placeholder_frame();
