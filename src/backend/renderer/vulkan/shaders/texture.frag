@@ -29,6 +29,8 @@ layout(std140, set = 1, binding = 0) uniform NiriBlend {
     float niri_tm_v;
     float niri_tm_ref_scale;
     float niri_tm_out_scale;
+    float niri_linear_target;
+    float niri_encode_pq;
     mat3 niri_gamut;
 };
 
@@ -118,7 +120,15 @@ vec3 niri_tonemap_apply(vec3 lin) {
 }
 
 // Premultiplied in, premultiplied out.
+// Keep FP16 values near unity at desktop white. PQ math uses 1.0 = 10,000 nits.
+vec3 niri_to_hdr(vec3 lin) {
+    return niri_linear_target > 0.5 ? lin * 100.0 : niri_pq_inv_eotf(lin);
+}
+
 vec4 niri_blend(vec4 color) {
+    // The composed primary plane is opaque over black. Its RGB already includes coverage.
+    if (niri_encode_pq > 0.5)
+        return vec4(niri_pq_inv_eotf(color.rgb * 0.01), 1.0);
     if (niri_hdr_to_sdr > 0.5) {
         float a = color.a;
         vec3 rgb = a > 0.0 ? color.rgb / a : color.rgb;
@@ -152,7 +162,7 @@ vec4 niri_blend(vec4 color) {
         vec3 rgb = a > 0.0 ? color.rgb / a : color.rgb;
         rgb = niri_pq_eotf(rgb) * (niri_hdr_ref_scale > 0.0 ? niri_hdr_ref_scale : 1.0);
         rgb = niri_tonemap_apply(niri_gamut * rgb);
-        rgb = niri_pq_inv_eotf(rgb);
+        rgb = niri_to_hdr(rgb);
         return vec4(rgb * a, a);
     }
 
@@ -183,7 +193,7 @@ vec4 niri_blend(vec4 color) {
             // Extended-linear content on an HDR output: absolute mapping to PQ, clamped to
             // the output volume, never tone mapped.
             rgb = niri_use_gamut > 0.5 ? niri_gamut * rgb : to_bt2020 * rgb;
-            rgb = niri_pq_inv_eotf(rgb * niri_linear_scale);
+            rgb = niri_to_hdr(rgb * niri_linear_scale);
         } else {
             // Extended-linear content on an SDR output: anchor the reference white to
             // display white, clamp the HDR headroom away, and gamma-encode.
@@ -199,7 +209,7 @@ vec4 niri_blend(vec4 color) {
 
     rgb = niri_use_gamut > 0.5 ? niri_gamut * rgb : to_bt2020 * rgb;
 
-    rgb = niri_pq_inv_eotf(rgb * niri_ref_lum_scale);
+    rgb = niri_to_hdr(rgb * niri_ref_lum_scale);
     return vec4(rgb * a, a);
 }
 
