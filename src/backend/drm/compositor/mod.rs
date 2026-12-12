@@ -1394,6 +1394,22 @@ struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer
 }
 
 impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame<A, F> {
+    fn discard_after_disable<U>(
+        current: &mut CompositorFrameState<A, F>,
+        pending: &mut Option<PendingFrame<A, F, U>>,
+        queued: &mut Option<QueuedFrame<A, F, U>>,
+        next: &mut Option<Self>,
+    ) {
+        current
+            .planes
+            .iter_mut()
+            .for_each(|(_, state)| *state = Default::default());
+        current.presentation_state = None;
+        *pending = None;
+        *queued = None;
+        *next = None;
+    }
+
     fn stage_vrr_update<U>(
         previous: bool,
         staged: Result<bool, DrmError>,
@@ -3309,9 +3325,9 @@ where
     /// It is recommended to call this function after this used [`Session`](crate::backend::session::Session)
     /// gets re-activated / VT switched to.
     ///
-    /// Usually you do not need to call this in other circumstances, but if
-    /// the state of the crtc is modified elsewhere, you may call this function
-    /// to reset it's internal state.
+    /// If the CRTC has lost its mode and all connectors, the old page flip may never
+    /// arrive. In this case old frames are discarded as in [`Self::clear`], without
+    /// issuing a second modeset. Check [`Self::pending_frame`] before awaiting a flip.
     pub fn reset_state(&mut self) -> Result<(), DrmError> {
         self.plane_damage_cache.get_mut().clear();
         self.retained_framebuffers.entries.clear();
@@ -3323,7 +3339,20 @@ where
         if let Some(pending) = &mut self.pending_frame {
             pending.frame.presentation_state = None;
         }
-        self.surface.reset_state()
+        self.surface.reset_state()?;
+        // Atomic and legacy surfaces both represent a missing DRM mode by a zero mode.
+        // Keep the queue intact after incomplete reads or an active session handoff.
+        if self.surface.current_mode().size() == (0, 0)
+            && self.surface.current_connectors().into_iter().next().is_none()
+        {
+            PreparedFrame::discard_after_disable(
+                &mut self.current_frame,
+                &mut self.pending_frame,
+                &mut self.queued_frame,
+                &mut self.next_frame,
+            );
+        }
+        Ok(())
     }
 
     #[profiling::function]
@@ -5575,14 +5604,12 @@ where
         self.retained_framebuffers.entries.clear();
         self.forget_failed_planes();
 
-        self.current_frame
-            .planes
-            .iter_mut()
-            .for_each(|(_, state)| *state = Default::default());
-        self.current_frame.presentation_state = None;
-        self.pending_frame = None;
-        self.queued_frame = None;
-        self.next_frame = None;
+        PreparedFrame::discard_after_disable(
+            &mut self.current_frame,
+            &mut self.pending_frame,
+            &mut self.queued_frame,
+            &mut self.next_frame,
+        );
 
         Ok(())
     }

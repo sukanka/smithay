@@ -257,6 +257,30 @@ fn prepared_frame(reset_pending: bool) -> TestPreparedFrame {
 }
 
 #[test]
+fn disabled_crtc_drops_old_flips_and_unsubmitted_frames() {
+    let state = FramePresentationState {
+        mode: PresentationMode::VSync,
+        vrr: true,
+    };
+    let mut current = frame(Some(state));
+    let mut pending = Some(PendingFrame {
+        frame: frame(Some(state)),
+        presentation_mode: PresentationMode::VSync,
+        user_data: 1,
+    });
+    let mut queued = Some(QueuedFrame {
+        prepared_frame: prepared_frame(true),
+        user_data: 2,
+    });
+    let mut next = Some(prepared_frame(false));
+    for _ in 0..2 {
+        TestPreparedFrame::discard_after_disable(&mut current, &mut pending, &mut queued, &mut next);
+        assert!(current.presentation_state.is_none());
+        assert!(pending.is_none() && queued.is_none() && next.is_none());
+    }
+}
+
+#[test]
 fn vrr_update_submits_unchanged_primary_even_when_cursor_updates_are_skipped() {
     let flags = FrameFlags::DEFAULT | FrameFlags::SKIP_CURSOR_ONLY_UPDATES;
     for direct in [false, true] {
