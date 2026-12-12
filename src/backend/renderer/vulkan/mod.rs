@@ -208,9 +208,8 @@ impl Drop for Device {
 ///
 /// The parameter block is ported from niri's `niri_blend` GLSL stage: it can encode
 /// electrical sRGB content into PQ/BT.2020 for HDR outputs, handle extended-linear
-/// (scRGB-style) content, convert PQ content back to SDR with ICtCp tone mapping, and
-/// re-encode PQ content through a gamut matrix. All fields zero (the default) is a
-/// passthrough.
+/// (scRGB-style) content, and convert PQ and HLG through linear BT.2020 with ICtCp
+/// tone mapping for HDR or SDR. All fields zero (the default) is a passthrough.
 ///
 /// Boolean parameters use 0.0 / 1.0. See `shaders/texture.frag` for the exact semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -235,13 +234,15 @@ pub struct ColorBlendParams {
     pub linear_target: f32,
     /// Encode the composited linear BT.2020 primary plane as opaque PQ over black.
     pub encode_pq: f32,
-    /// Column-major 3x3 gamut conversion matrix, used when `use_gamut` is set.
+    /// HLG reference display peak / 10,000 cd/m². Zero disables HLG decoding.
+    pub hlg_scale: f32,
+    /// Column-major gamut matrix. PQ and HLG use source to BT.2020 even on SDR outputs.
     pub gamut: [f32; 9],
 }
 
 impl ColorBlendParams {
-    /// std140 layout of the shader's parameter block: 15 tightly packed scalars, rounded up
-    /// to the next 16-byte boundary, followed by a mat3 (three vec4-aligned columns).
+    /// std140 layout of the shader's parameter block: 16 tightly packed scalars
+    /// followed by a mat3 (three vec4-aligned columns).
     pub(super) fn to_std140(self) -> [f32; PARAMS_FLOATS] {
         let mut out = [0.0f32; PARAMS_FLOATS];
         out[0] = self.hdr_pq;
@@ -259,6 +260,7 @@ impl ColorBlendParams {
         out[12] = self.tm_out_scale;
         out[13] = self.linear_target;
         out[14] = self.encode_pq;
+        out[15] = self.hlg_scale;
         for col in 0..3 {
             for row in 0..3 {
                 out[16 + col * 4 + row] = self.gamut[col * 3 + row];
