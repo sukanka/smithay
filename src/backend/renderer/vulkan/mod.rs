@@ -233,6 +233,7 @@ pub struct ColorBlendParams {
     /// Convert content into linear BT.2020 (1.0 = 100 cd/m²) for floating-point blending.
     pub linear_target: f32,
     /// Encode the composited linear BT.2020 primary plane as opaque PQ over black.
+    /// Use 1.0 for plain encoding or 2.0 for ordered dithering to a 10-bit target.
     pub encode_pq: f32,
     /// HLG reference display peak / 10,000 cd/m². Zero disables HLG decoding.
     pub hlg_scale: f32,

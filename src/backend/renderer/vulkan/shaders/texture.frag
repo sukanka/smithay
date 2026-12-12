@@ -169,6 +169,22 @@ vec3 niri_to_hdr(vec3 lin) {
     return niri_linear_target > 0.5 ? lin * 100.0 : niri_pq_inv_eotf(lin);
 }
 
+float niri_bayer2(vec2 p) {
+    vec2 bit = mod(p, 2.0);
+    return 2.0 * abs(bit.x - bit.y) + bit.y;
+}
+
+vec3 niri_dither_pq10(vec3 pq) {
+    // One centered 8x8 Bayer threshold for all channels, fixed to the output pixel.
+    vec2 p = floor(gl_FragCoord.xy);
+    float rank = 16.0 * niri_bayer2(p) + 4.0 * niri_bayer2(floor(p * 0.5))
+               + niri_bayer2(floor(p * 0.25));
+    // PQ10 decoded through FP16 can miss the original code by ~0.11 LSB
+    // with truncation. Protect those codes without rescaling the other thresholds.
+    float threshold = clamp((rank + 0.5) / 64.0, 0.125, 0.875);
+    return floor(clamp(pq, 0.0, 1.0) * 1023.0 + threshold) / 1023.0;
+}
+
 // Premultiplied in, premultiplied out.
 vec4 niri_blend(vec4 color) {
     // The composed primary plane is opaque over black. Its RGB already includes coverage.
@@ -177,7 +193,10 @@ vec4 niri_blend(vec4 color) {
         // Preserve scene Y here even when gray exceeds the display peak.
         if (niri_use_gamut > 0.5)
             lin = niri_limit_gamut(lin, niri_gamut * lin, niri_luminance(lin));
-        return vec4(niri_pq_inv_eotf(lin), 1.0);
+        vec3 pq = niri_pq_inv_eotf(lin);
+        if (niri_encode_pq > 1.5)
+            pq = niri_dither_pq10(pq);
+        return vec4(pq, 1.0);
     }
     if (niri_hdr_to_sdr > 0.5)
         return niri_to_sdr(color);
