@@ -134,11 +134,36 @@ vec3 niri_to_hdr(vec3 lin) {
     return niri_linear_target > 0.5 ? lin * 100.0 : niri_pq_inv_eotf(lin);
 }
 
+// Both spaces share D65. Find the intersection with the target RGB cube
+// along the constant-luminance line to gray, keeping the signal in BT.2020.
+vec3 niri_limit_gamut(vec3 rgb) {
+    vec3 target = niri_gamut * rgb;
+    float lo = min(target.r, min(target.g, target.b));
+    float hi = max(target.r, max(target.g, target.b));
+    if (lo >= 0.0 && hi <= niri_tm_out_scale)
+        return rgb;
+
+    float y = dot(rgb, vec3(0.2627, 0.6780, 0.0593));
+    // If even gray exceeds the target, preserve Y for the final PQ encode.
+    if (y <= 0.0 || y >= niri_tm_out_scale)
+        return vec3(y);
+    float s = 1.0;
+    if (lo < 0.0)
+        s = y / (y - lo);
+    if (hi > niri_tm_out_scale)
+        s = min(s, (niri_tm_out_scale - y) / (hi - y));
+    return mix(vec3(y), rgb, s);
+}
+
 // Premultiplied in, premultiplied out.
 vec4 niri_blend(vec4 color) {
     // The composed primary plane is opaque over black. Its RGB already includes coverage.
-    if (niri_encode_pq > 0.5)
-        return vec4(niri_pq_inv_eotf(color.rgb * 0.01), 1.0);
+    if (niri_encode_pq > 0.5) {
+        vec3 lin = color.rgb * 0.01;
+        if (niri_use_gamut > 0.5)
+            lin = niri_limit_gamut(lin);
+        return vec4(niri_pq_inv_eotf(lin), 1.0);
+    }
     if (niri_hdr_to_sdr > 0.5)
         return niri_to_sdr(color);
 
