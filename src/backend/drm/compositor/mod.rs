@@ -3339,12 +3339,22 @@ where
         if let Some(pending) = &mut self.pending_frame {
             pending.frame.presentation_state = None;
         }
-        self.surface.reset_state()?;
-        // Atomic and legacy surfaces both represent a missing DRM mode by a zero mode.
-        // Keep the queue intact after incomplete reads or an active session handoff.
-        if self.surface.current_mode().size() == (0, 0)
-            && self.surface.current_connectors().into_iter().next().is_none()
-        {
+        let reset = self.surface.reset_state();
+        // Rebuilding property blobs can fail after reading a disabled CRTC. On error
+        // require a fresh kernel read before abandoning a pending flip. Never infer a
+        // disable from a stale or partially updated software snapshot.
+        let disabled = if reset.is_ok() {
+            self.surface.current_mode().size() == (0, 0)
+                && self.surface.current_connectors().into_iter().next().is_none()
+        } else {
+            self.pending_frame.is_some()
+                && self.surface.is_active()
+                && self
+                    .surface
+                    .get_crtc(self.surface.crtc())
+                    .is_ok_and(|info| info.mode().is_none())
+        };
+        if disabled {
             PreparedFrame::discard_after_disable(
                 &mut self.current_frame,
                 &mut self.pending_frame,
@@ -3352,7 +3362,7 @@ where
                 &mut self.next_frame,
             );
         }
-        Ok(())
+        reset
     }
 
     #[profiling::function]
