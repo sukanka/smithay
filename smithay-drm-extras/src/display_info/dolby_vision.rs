@@ -5,6 +5,8 @@
 //! The field encodings follow edid-decode's `cta_dolby_video`:
 //! https://git.linuxtv.org/v4l-utils.git/tree/utils/edid-decode/parse-cta-block.cpp
 
+use std::convert::TryFrom;
+
 /// Sink capabilities advertised by a version 2 Dolby Vision EDID block.
 ///
 /// These are sink capabilities only. They do not prove that the GPU can send a
@@ -34,19 +36,41 @@ pub struct DolbyVisionCapabilities {
 }
 
 impl DolbyVisionCapabilities {
-    /// Extract Dolby Vision version 2 capabilities from a complete EDID blob.
+    /// Check the EDID header, extension count, each 128-byte checksum and CTA data block bounds.
     ///
-    /// Validates the header, advertised length, all block checksums and CTA data
-    /// block bounds. Unsupported Dolby block versions, malformed data, and
-    /// duplicate version 2 Dolby blocks return `None`. This parser does not
-    /// interpret HDMI Forum extension-count overrides or DisplayID containers.
+    /// With a valid HDMI Forum EDID Extension Override Data Block (HF-EEODB), accepts
+    /// either the base block's advertised length or the full override length.
+    /// This checks framing independently of Dolby Vision support. Vendor payloads and
+    /// the contents of non-CTA extensions such as DisplayID are not interpreted.
+    pub fn is_valid_edid(data: &[u8]) -> bool {
+        Self::walk_edid(data, |_| Some(())).is_some()
+    }
+
+    /// Extract Dolby Vision version 2 capabilities from an EDID.
+    ///
+    /// Applies the same checks as [`Self::is_valid_edid`]. Returns `None` for an invalid
+    /// EDID, a missing or malformed Dolby Vision v2 block, or multiple v2 blocks.
     pub fn from_edid(data: &[u8]) -> Option<Self> {
+        let mut capabilities = None;
+        Self::walk_edid(data, |payload| {
+            if payload.first()? >> 5 == 2 {
+                if capabilities.is_some() {
+                    return None;
+                }
+                capabilities = Some(Self::from_v2_payload(payload)?);
+            }
+            Some(())
+        })?;
+        capabilities
+    }
+
+    fn walk_edid(data: &[u8], mut visit_dolby: impl FnMut(&[u8]) -> Option<()>) -> Option<()> {
         const HEADER: [u8; 8] = [0, 255, 255, 255, 255, 255, 255, 0];
         const BLOCK_SIZE: usize = 128;
-        if data.len() < BLOCK_SIZE || data.len() > 256 * BLOCK_SIZE || data[..8] != HEADER {
-            return None;
-        }
-        if data.len() != (usize::from(data[126]) + 1) * BLOCK_SIZE {
+        let mut extensions = data.chunks_exact(BLOCK_SIZE);
+        let base = extensions.next()?;
+        let extension_count = u8::try_from(extensions.len()).ok()?;
+        if !extensions.remainder().is_empty() || !base.starts_with(&HEADER) {
             return None;
         }
         if data
@@ -56,13 +80,17 @@ impl DolbyVisionCapabilities {
             return None;
         }
 
-        let mut capabilities = None;
-        for extension in data[BLOCK_SIZE..].chunks_exact(BLOCK_SIZE) {
+        let mut override_count = None;
+        for (index, extension) in extensions.enumerate() {
             // CTA revision 3 introduced the extended data block tags.
-            if extension[0] != 0x02 || extension[1] < 3 || extension[2] == 0 {
+            if extension[0] != 0x02 || extension[1] < 3 {
                 continue;
             }
             let end = usize::from(extension[2]);
+            // A zero DTD offset means only padding follows the CTA header.
+            if end == 0 && extension[4..127].iter().all(|&byte| byte == 0) {
+                continue;
+            }
             if !(4..=127).contains(&end) {
                 return None;
             }
@@ -74,22 +102,23 @@ impl DolbyVisionCapabilities {
                 if next > end {
                     return None;
                 }
-                let block = &extension[offset + 1..next];
-                // Extended vendor-specific video tag, then Dolby's little-endian OUI.
-                if tag == 7 && block.starts_with(&[0x01, 0x46, 0xd0, 0x00]) {
-                    let payload = &block[4..];
-                    let version = payload.first()? >> 5;
-                    if version == 2 {
-                        if capabilities.is_some() {
-                            return None;
-                        }
-                        capabilities = Some(Self::from_v2_payload(payload)?);
+                match (tag, &extension[offset + 1..next]) {
+                    // HDMI 2.1 §10.3.6 permits exactly one HF-EEODB, in bytes 4..=6 of block 1.
+                    (7, [0x78, count]) if index == 0 && offset == 4 && base[126] == 1 && *count > 1 => {
+                        override_count = Some(*count);
                     }
+                    (7, [0x78, ..] | []) => return None,
+                    // Extended vendor-specific video tag, then Dolby's little-endian OUI.
+                    (7, [0x01, 0x46, 0xd0, 0x00, payload @ ..]) => visit_dolby(payload)?,
+                    _ => {}
                 }
                 offset = next;
             }
         }
-        capabilities
+
+        // Legacy readers can expose just the base-advertised blocks. Any extra blocks
+        // must complete the override, even if a Dolby block was already found.
+        (extension_count == base[126] || Some(extension_count) == override_count).then_some(())
     }
 
     fn from_v2_payload(payload: &[u8]) -> Option<Self> {
@@ -164,6 +193,174 @@ mod tests {
         edid
     }
 
+    fn eeodb_edid() -> Vec<u8> {
+        let mut data = edid(&DISPLAY_PAYLOAD);
+        let cta = &mut data[128..];
+        cta.copy_within(4..16, 7);
+        cta[2] += 3;
+        cta[4..7].copy_from_slice(&[0xe2, 0x78, 2]);
+        checksum(cta);
+
+        let mut display_id = [0; 128];
+        display_id[..3].copy_from_slice(&[0x70, 0x12, 0x79]);
+        display_id[126] = 0u8.wrapping_sub(0x12 + 0x79);
+        checksum(&mut display_id);
+        data.extend_from_slice(&display_id);
+        data
+    }
+
+    #[track_caller]
+    fn assert_invalid(data: &[u8]) {
+        assert!(!DolbyVisionCapabilities::is_valid_edid(data));
+        assert!(DolbyVisionCapabilities::from_edid(data).is_none());
+    }
+
+    #[test]
+    fn validates_edids_without_a_data_block_collection() {
+        let mut data = edid(&DISPLAY_PAYLOAD);
+        data[130..255].fill(0);
+        checksum(&mut data[128..]);
+        assert!(DolbyVisionCapabilities::is_valid_edid(&data));
+        data[132] = 1;
+        checksum(&mut data[128..]);
+        assert_invalid(&data);
+
+        data[126] = 0;
+        checksum(&mut data[..128]);
+        assert!(DolbyVisionCapabilities::is_valid_edid(&data[..128]));
+        assert_eq!(DolbyVisionCapabilities::from_edid(&data[..128]), None);
+    }
+
+    #[test]
+    fn accepts_base_and_override_lengths_for_the_same_display() {
+        let data = eeodb_edid();
+        let expected = DolbyVisionCapabilities::from_edid(&edid(&DISPLAY_PAYLOAD)).unwrap();
+        for blob in [&data[..256], &data[..]] {
+            assert!(DolbyVisionCapabilities::is_valid_edid(blob));
+            assert_eq!(DolbyVisionCapabilities::from_edid(blob), Some(expected));
+        }
+    }
+
+    #[test]
+    fn accepts_no_dolby_block_and_searches_later_cta_extensions() {
+        let mut data = eeodb_edid();
+        data[130] = 7;
+        data[135..147].fill(0);
+        checksum(&mut data[128..256]);
+        for blob in [&data[..256], &data[..]] {
+            assert!(DolbyVisionCapabilities::is_valid_edid(blob));
+            assert_eq!(DolbyVisionCapabilities::from_edid(blob), None);
+        }
+
+        let ordinary = edid(&DISPLAY_PAYLOAD);
+        data[256..].copy_from_slice(&ordinary[128..]);
+        let expected = DolbyVisionCapabilities::from_edid(&ordinary).unwrap();
+        assert_eq!(DolbyVisionCapabilities::from_edid(&data), Some(expected));
+    }
+
+    #[test]
+    fn rejects_partial_overrides_extra_blocks_and_bad_checksums() {
+        let mut data = eeodb_edid();
+        for end in 257..384 {
+            assert_invalid(&data[..end]);
+        }
+        for index in [127, 255, 383] {
+            data[index] ^= 1;
+            assert_invalid(&data);
+            data[index] ^= 1;
+        }
+        data.extend_from_within(256..384);
+        assert_invalid(&data);
+        data[134] = 3;
+        checksum(&mut data[128..256]);
+        assert_invalid(&data[..384]);
+        assert!(DolbyVisionCapabilities::from_edid(&data[..256]).is_some());
+        assert!(DolbyVisionCapabilities::from_edid(&data).is_some());
+    }
+
+    #[test]
+    fn rejects_invalid_override_counts_even_at_the_base_length() {
+        for count in [0, 1] {
+            let mut data = eeodb_edid();
+            data[134] = count;
+            checksum(&mut data[128..256]);
+            assert_invalid(&data[..256]);
+            assert_invalid(&data);
+        }
+        for count in [0, 2, 3] {
+            let mut data = eeodb_edid();
+            data[126] = count;
+            checksum(&mut data[..128]);
+            assert_invalid(&data);
+        }
+    }
+
+    #[test]
+    fn requires_a_complete_override_at_the_start_of_block_one() {
+        for (index, value) in [(128, 0x70), (129, 2), (132, 0x62), (133, 0x79)] {
+            let mut data = eeodb_edid();
+            data[index] = value;
+            checksum(&mut data[128..256]);
+            assert_invalid(&data);
+        }
+        for end in [0, 4, 5, 6, 128, 255] {
+            let mut data = eeodb_edid();
+            data[130] = end;
+            checksum(&mut data[128..256]);
+            assert_invalid(&data);
+        }
+        for length in [0, 1, 3] {
+            let mut data = eeodb_edid();
+            data[130] = 5 + length;
+            data[132] = 0xe0 | length;
+            checksum(&mut data[128..256]);
+            assert_invalid(&data[..256]);
+            assert_invalid(&data);
+        }
+
+        let mut data = eeodb_edid();
+        data[132..147].rotate_left(3);
+        checksum(&mut data[128..256]);
+        assert_invalid(&data[..256]);
+        assert_invalid(&data);
+    }
+
+    #[test]
+    fn ignores_override_bytes_inside_another_data_block() {
+        let mut data = eeodb_edid();
+        let cta = &mut data[128..256];
+        cta[2] = 23;
+        cta[19..23].copy_from_slice(&[0x43, 0xe2, 0x78, 2]);
+        checksum(cta);
+        assert!(DolbyVisionCapabilities::from_edid(&data).is_some());
+
+        data[133] = 0x0f;
+        checksum(&mut data[128..256]);
+        assert!(DolbyVisionCapabilities::from_edid(&data[..256]).is_some());
+        assert_invalid(&data);
+        data[126] = 2;
+        checksum(&mut data[..128]);
+        assert!(DolbyVisionCapabilities::from_edid(&data).is_some());
+    }
+
+    #[test]
+    fn rejects_duplicate_overrides_and_overruns_after_a_dolby_match() {
+        let mut data = eeodb_edid();
+        data[130] = 22;
+        data.copy_within(132..135, 147);
+        checksum(&mut data[128..256]);
+        assert_invalid(&data[..256]);
+        assert_invalid(&data);
+
+        let mut data = eeodb_edid();
+        data[256..263].copy_from_slice(&[2, 3, 7, 0, 0xe2, 0x78, 2]);
+        checksum(&mut data[256..]);
+        assert_invalid(&data);
+        data[260] = 0x43;
+        checksum(&mut data[256..]);
+        assert_invalid(&data);
+    }
+
     #[test]
     fn decodes_display_capabilities_and_physical_units() {
         let caps = DolbyVisionCapabilities::from_edid(&edid(&DISPLAY_PAYLOAD)).unwrap();
@@ -222,24 +419,24 @@ mod tests {
     fn rejects_truncated_oversized_and_bad_checksum_edids() {
         let valid = edid(&DISPLAY_PAYLOAD);
         for length in 0..valid.len() {
-            assert!(DolbyVisionCapabilities::from_edid(&valid[..length]).is_none());
+            assert_invalid(&valid[..length]);
         }
         let mut damaged = valid.clone();
         damaged[0] = 1;
         checksum(&mut damaged[..128]);
-        assert!(DolbyVisionCapabilities::from_edid(&damaged).is_none());
+        assert_invalid(&damaged);
         for offset in [20, 200] {
             let mut damaged = valid.clone();
             damaged[offset] ^= 1;
-            assert!(DolbyVisionCapabilities::from_edid(&damaged).is_none());
+            assert_invalid(&damaged);
         }
         let mut damaged = valid.clone();
         damaged[126] = 2;
         checksum(&mut damaged[..128]);
-        assert!(DolbyVisionCapabilities::from_edid(&damaged).is_none());
+        assert_invalid(&damaged);
         let mut damaged = valid;
         damaged.resize(257 * 128, 0);
-        assert!(DolbyVisionCapabilities::from_edid(&damaged).is_none());
+        assert_invalid(&damaged);
     }
 
     #[test]
@@ -248,7 +445,7 @@ mod tests {
             let mut data = edid(&DISPLAY_PAYLOAD);
             data[130] = end;
             checksum(&mut data[128..]);
-            assert!(DolbyVisionCapabilities::from_edid(&data).is_none());
+            assert_invalid(&data);
         }
         for (index, value) in [
             (128, 0x70),
@@ -271,7 +468,7 @@ mod tests {
         data[130] = 17;
         data[144] = 0xff;
         checksum(&mut data[128..]);
-        assert!(DolbyVisionCapabilities::from_edid(&data).is_none());
+        assert_invalid(&data);
 
         let mut data = edid(&DISPLAY_PAYLOAD);
         data.extend_from_within(128..256);
