@@ -3506,22 +3506,27 @@ where
     /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
     /// was received after calling [`DrmCompositor::queue_frame`] on this surface.
     /// Otherwise the underlying swapchain will run out of buffers eventually.
-    #[profiling::function]
     pub fn frame_submitted(&mut self) -> FrameResult<U, A, F> {
-        let Some(PendingFrame {
-            mut frame, user_data, ..
-        }) = self.pending_frame.take()
-        else {
-            return Err(FrameError::EmptyFrame);
-        };
+        let (data, submission) = self.frame_submitted_with_result().ok_or(FrameError::EmptyFrame)?;
+        submission.map(|()| data)
+    }
 
+    /// Complete the pending flip as in [`Self::frame_submitted`], keeping its user data
+    /// even if submission of the next queued frame fails. Returns `None` if no flip was
+    /// pending. The result is `Ok(())` if there was no queued frame or it was submitted.
+    #[profiling::function]
+    pub fn frame_submitted_with_result(&mut self) -> Option<(U, FrameResult<(), A, F>)> {
+        let PendingFrame {
+            mut frame, user_data, ..
+        } = self.pending_frame.take()?;
         std::mem::swap(&mut frame, &mut self.current_frame);
         self.update_post_blend_draining();
-        if self.queued_frame.is_some() {
-            self.submit()?;
-        }
-
-        Ok(user_data)
+        let submission = if self.queued_frame.is_some() {
+            self.submit().map(|_| ())
+        } else {
+            Ok(())
+        };
+        Some((user_data, submission))
     }
 
     /// Reset the underlying buffers
