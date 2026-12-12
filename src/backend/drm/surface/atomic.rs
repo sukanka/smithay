@@ -7,6 +7,7 @@ use drm::control::{
     plane, property,
 };
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 #[cfg(debug_assertions)]
 use std::fmt;
@@ -81,6 +82,8 @@ impl Drop for HdmiVsifBlob {
 /// as an already-created property blob.
 #[derive(Debug, Clone)]
 pub struct ResolvedColorState {
+    /// A failed reprobe must not let a later request reuse old connector enum IDs.
+    needs_refresh: bool,
     /// Raw value of the requested colorspace per connector. Connectors without a
     /// `Colorspace` property (only permitted for [`Colorspace::Default`]) are absent.
     colorspace_values: HashMap<connector::Handle, u64>,
@@ -97,6 +100,7 @@ pub struct ResolvedColorState {
 impl Default for ResolvedColorState {
     fn default() -> Self {
         ResolvedColorState {
+            needs_refresh: false,
             colorspace_values: HashMap::new(),
             hdmi_links: HashMap::new(),
             hdr_blob: property::Value::Blob(0),
@@ -133,6 +137,7 @@ impl PartialEq for State {
             && self.vrr == other.vrr
             && self.connectors == other.connectors
             && self.color_state == other.color_state
+            && self.resolved_color.needs_refresh == other.resolved_color.needs_refresh
             && self.resolved_color.hdmi_links == other.resolved_color.hdmi_links
     }
 }
@@ -217,13 +222,20 @@ impl State {
                 }
             };
             let (ids, values) = props.as_props_and_values();
-            let crtc_id = u64::from(property::Value::CRTC(Some(crtc)));
-            if !ids
-                .iter()
-                .zip(values)
-                .any(|(&id, &val)| id == crtc_prop && val == crtc_id)
-            {
+            let raw = |prop| {
+                ids.iter()
+                    .zip(values)
+                    .find_map(|(&id, &val)| (id == prop).then_some(val))
+            };
+            if raw(crtc_prop) != Some(u64::from(property::Value::CRTC(Some(crtc)))) {
                 continue;
+            }
+            // Only a common readback can confirm the previously accepted cap on a cloned output.
+            let bpc = prop_mapping.conn_prop_handle(*conn, "max bpc").ok().and_then(raw);
+            if current_connectors.is_empty() {
+                resolved_color.max_bpc = bpc;
+            } else if resolved_color.max_bpc != bpc {
+                resolved_color.max_bpc = None;
             }
             current_connectors.insert(*conn);
             // A foreign non-Auto pair must survive ordinary SDR commits.
@@ -254,9 +266,7 @@ impl State {
 
         // Read back the current color state of the connectors, so that e.g. HDR signalling
         // left enabled by a previous KMS client is known and gets reset on our next commit.
-        //
-        // `max bpc` is deliberately not read back: `None` means "leave the property alone",
-        // so reading back the kernel's current value would only force spurious modesets.
+        // Keep unmanaged `max bpc` as None. Only reset_state can confirm a previous request.
         let mut color_state = ConnectorColorState::default();
         for conn in &current_connectors {
             let Ok(props) = fd.get_properties(*conn) else {
@@ -343,20 +353,46 @@ impl State {
         })
     }
 
+    fn retain_color_requests(&mut self, current: &Self) {
+        if self.connectors != current.connectors {
+            return;
+        }
+        if self.resolved_color.hdmi_links == current.resolved_color.hdmi_links {
+            self.color_state.hdmi_link = current.color_state.hdmi_link;
+        }
+        self.color_state.max_bpc = current
+            .color_state
+            .max_bpc
+            .filter(|&bpc| self.resolved_color.max_bpc == Some(u64::from(bpc)));
+    }
+
     fn resolve_color_for(
         &self,
-        fd: &(impl DevPath + ControlDevice),
+        enum_value: impl FnMut(property::Handle, &str) -> Result<Option<u64>, Error>,
         mapping: &PropMapping,
         connectors: &HashSet<connector::Handle>,
     ) -> Result<ResolvedColorState, Error> {
         resolve_color_state(
-            |prop, name| connector_enum_value(fd, prop, name),
+            enum_value,
             mapping,
             &self.color_state,
             self.resolved_color.hdr_blob,
             self.resolved_color.hdmi_vsif_blob.clone(),
             connectors.iter().copied(),
         )
+    }
+
+    fn color_for_request(
+        &self,
+        mapping: &PropMapping,
+        enum_value: impl FnMut(property::Handle, &str) -> Result<Option<u64>, Error>,
+    ) -> Result<Cow<'_, ResolvedColorState>, Error> {
+        if self.resolved_color.needs_refresh {
+            self.resolve_color_for(enum_value, mapping, &self.connectors)
+                .map(Cow::Owned)
+        } else {
+            Ok(Cow::Borrowed(&self.resolved_color))
+        }
     }
 
     fn clear(&mut self) {
@@ -411,6 +447,22 @@ fn read_hdmi_link(
         format: raw(format, HDMI_FORMAT)?,
         bpc: raw(bpc, HDMI_BPC)?,
     })
+}
+
+fn commit_test_error(
+    crtc: crtc::Handle,
+    dev: Option<std::path::PathBuf>,
+    color_changed: bool,
+    source: std::io::Error,
+) -> Error {
+    let errmsg = "Error testing screen configuration before commit";
+    // The final TEST_ONLY can reject a transition that passed the earlier color test.
+    // Preserve EINVAL for the same recovery path as a rejected real commit.
+    if color_changed && source.kind() == std::io::ErrorKind::InvalidInput {
+        Error::Access(AccessError { errmsg, dev, source })
+    } else {
+        atomic_test_error(crtc, dev, errmsg, source)
+    }
 }
 
 fn connector_enum_value(
@@ -652,6 +704,10 @@ impl AtomicDrmSurface {
         }
     }
 
+    fn enum_values(&self) -> impl FnMut(property::Handle, &str) -> Result<Option<u64>, Error> + '_ {
+        |prop, name| connector_enum_value(&*self.fd, prop, name)
+    }
+
     pub fn current_connectors(&self) -> HashSet<connector::Handle> {
         self.state.read().unwrap().connectors.clone()
     }
@@ -738,7 +794,7 @@ impl AtomicDrmSurface {
             connectors.insert(conn);
 
             // resolve the pending color state for the new connector as well
-            let resolved_color = pending.resolve_color_for(&*self.fd, &prop_mapping, &connectors)?;
+            let resolved_color = pending.resolve_color_for(self.enum_values(), &prop_mapping, &connectors)?;
 
             let req = AtomicRequest::build_request(
                 &prop_mapping,
@@ -810,12 +866,13 @@ impl AtomicDrmSurface {
 
         let mut connectors = pending.connectors.clone();
         connectors.remove(&conn);
+        let resolved_color = pending.resolve_color_for(self.enum_values(), &prop_mapping, &connectors)?;
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
             Some(pending.blob),
             pending.vrr,
-            Some(&pending.resolved_color),
+            Some(&resolved_color),
             &connectors,
             current.connectors.difference(&connectors),
             [&plane_state],
@@ -835,9 +892,8 @@ impl AtomicDrmSurface {
             })?;
 
         // seems to be, lets remove the connector
-        pending.connectors.remove(&conn);
-        pending.resolved_color.colorspace_values.remove(&conn);
-        pending.resolved_color.hdmi_links.remove(&conn);
+        pending.connectors = connectors;
+        pending.resolved_color = resolved_color;
 
         Ok(())
     }
@@ -879,7 +935,7 @@ impl AtomicDrmSurface {
             }),
         };
         // re-resolve the pending color state for the new connector set
-        let resolved_color = pending.resolve_color_for(&*self.fd, &prop_mapping, &conns)?;
+        let resolved_color = pending.resolve_color_for(self.enum_values(), &prop_mapping, &conns)?;
 
         let req = AtomicRequest::build_request(
             &prop_mapping,
@@ -921,6 +977,9 @@ impl AtomicDrmSurface {
         let current = self.state.read().unwrap();
         let mut pending = self.pending.write().unwrap();
 
+        let prop_mapping = self.prop_mapping.read().unwrap();
+        let color = pending.color_for_request(&prop_mapping, self.enum_values())?;
+
         // check if new config is supported
         let new_blob = self.fd.create_property_blob(&mode).map_err(|source| {
             Error::Access(AccessError {
@@ -932,7 +991,6 @@ impl AtomicDrmSurface {
 
         let test_buffer = self.create_test_buffer(mode.size(), self.plane)?;
 
-        let prop_mapping = self.prop_mapping.read().unwrap();
         let plane_state = PlaneState {
             handle: self.plane,
             config: Some(PlaneConfig {
@@ -951,7 +1009,7 @@ impl AtomicDrmSurface {
             self.crtc,
             Some(new_blob),
             pending.vrr,
-            Some(&pending.resolved_color),
+            Some(&color),
             &pending.connectors,
             current.connectors.difference(&pending.connectors),
             [&plane_state],
@@ -1040,6 +1098,7 @@ impl AtomicDrmSurface {
             return Ok(());
         }
         let prop_mapping = self.prop_mapping.read().unwrap();
+        let color = pending.color_for_request(&prop_mapping, self.enum_values())?;
 
         if value && prop_mapping.crtc_prop_handle(self.crtc, "VRR_ENABLED").is_err() {
             return Err(Error::UnknownProperty {
@@ -1070,7 +1129,7 @@ impl AtomicDrmSurface {
             self.crtc,
             Some(pending.blob),
             value,
-            Some(&pending.resolved_color),
+            Some(&color),
             &pending.connectors,
             current.connectors.difference(&pending.connectors),
             [&plane_config],
@@ -1279,7 +1338,7 @@ impl AtomicDrmSurface {
 
         let prop_mapping = self.prop_mapping.read().unwrap();
         let resolved = match resolve_color_state(
-            |prop, name| connector_enum_value(&*self.fd, prop, name),
+            self.enum_values(),
             &prop_mapping,
             &color_state,
             hdr_blob,
@@ -1406,13 +1465,14 @@ impl AtomicDrmSurface {
         let pending_conns = pending.connectors.clone();
         let removed = current_conns.difference(&pending_conns);
         let prop_mapping = self.prop_mapping.read().unwrap();
+        let color = pending.color_for_request(&prop_mapping, self.enum_values())?;
 
         let req = AtomicRequest::build_request(
             &prop_mapping,
             self.crtc,
             Some(pending.blob),
             pending.vrr,
-            Some(&pending.resolved_color),
+            Some(&color),
             &pending_conns,
             removed,
             &*planes,
@@ -1463,7 +1523,7 @@ impl AtomicDrmSurface {
         let planes = planes.into_iter().collect::<Vec<_>>();
         let mut current = self.state.write().unwrap();
         let mut used_planes = self.used_planes.lock().unwrap();
-        let pending = self.pending.read().unwrap();
+        let mut pending = self.pending.write().unwrap();
 
         debug!(current = ?*current, pending = ?*pending, ?planes, "Preparing Commit",);
 
@@ -1496,6 +1556,9 @@ impl AtomicDrmSurface {
 
         // Keep ownership changes serialized with device resets and other modesets.
         let mut prop_mapping = self.prop_mapping.write().unwrap();
+        if let Cow::Owned(color) = pending.color_for_request(&prop_mapping, self.enum_values())? {
+            pending.resolved_color = color;
+        }
         let originals = hdmi_link_originals_after_commit(&prop_mapping, &current, &pending, |conn| {
             let props = self.fd.get_properties(conn).map_err(|source| AccessError {
                 errmsg: "Failed to read HDMI link properties",
@@ -1520,10 +1583,10 @@ impl AtomicDrmSurface {
             req.build()?,
         ) {
             warn!("New screen configuration invalid!:\n\t{:?}\n\t{}\n", req, err);
-            return Err(atomic_test_error(
+            return Err(commit_test_error(
                 self.crtc,
                 self.fd.dev_path(),
-                "Error testing screen configuration before commit",
+                current.color_state != pending.color_state,
                 err,
             ));
         }
@@ -1742,21 +1805,18 @@ impl AtomicDrmSurface {
         let mut current = self.state.write().unwrap();
         let mut pending = self.pending.write().unwrap();
         let mut mapping = self.prop_mapping.write().unwrap();
+        // A reprobe can change property IDs even if it fails partway through. A queued
+        // frame can still reach commit() without staging its color state again.
+        pending.resolved_color.needs_refresh = true;
         let mut snapshot = if let Some(fd) = fd {
             State::current_state(fd, self.crtc, &mut mapping)?
         } else {
             State::current_state(&*self.fd, self.crtc, &mut mapping)?
         };
-        if snapshot.connectors == current.connectors
-            && snapshot.resolved_color.hdmi_links == current.resolved_color.hdmi_links
-        {
-            snapshot.color_state.hdmi_link = current.color_state.hdmi_link;
-        }
+        snapshot.retain_color_requests(&current);
         *current = snapshot;
-        // Re-resolve per-connector enum values against the refreshed property mapping.
-        if pending.color_state.hdmi_link.is_some() {
-            pending.resolved_color = pending.resolve_color_for(&*self.fd, &mapping, &pending.connectors)?;
-        }
+        pending.resolved_color =
+            pending.resolve_color_for(self.enum_values(), &mapping, &pending.connectors)?;
         drop(mapping);
 
         // Re-initialize the mode blob which might got lost after suspend/resume
@@ -1892,6 +1952,23 @@ mod test {
     use super::{AtomicDrmSurface, read_crtc_flags};
 
     #[test]
+    fn commit_test_preserves_einval_for_color_recovery() {
+        use super::*;
+        use std::{io, num::NonZeroU32};
+
+        let crtc = crtc::Handle::from(NonZeroU32::new(1).unwrap());
+        let failure =
+            |changed, errno| commit_test_error(crtc, None, changed, io::Error::from_raw_os_error(errno));
+        for errno in [libc::EINVAL, libc::EBUSY, libc::EACCES] {
+            assert!(
+                matches!(failure(true, errno), Error::Access(err) if err.source.raw_os_error() == Some(errno))
+            );
+        }
+        assert!(matches!(failure(false, libc::EINVAL), Error::TestFailed(_)));
+        assert!(matches!(failure(true, libc::EIO), Error::TestFailed(_)));
+    }
+
+    #[test]
     fn hdmi_link_resolves_per_connector_and_rejects_incomplete_pairs() {
         use super::*;
         use std::num::NonZeroU32;
@@ -1979,6 +2056,51 @@ mod test {
     }
 
     #[test]
+    fn reset_preserves_only_confirmed_color_requests_for_rollback() {
+        use super::*;
+        use std::num::NonZeroU32;
+
+        let conn = connector::Handle::from(NonZeroU32::new(1).unwrap());
+        let mut accepted = State {
+            active: true,
+            mode: Mode::from(drm_ffi::drm_mode_modeinfo::default()),
+            blob: property::Value::Blob(400),
+            vrr: false,
+            connectors: HashSet::from([conn]),
+            color_state: ConnectorColorState {
+                hdmi_vsif: Some(HdmiVsifMetadata::low_latency_dolby_vision()),
+                hdmi_link: Some(HdmiLink {
+                    format: HdmiColorFormat::Rgb,
+                    bpc: 12,
+                }),
+                max_bpc: Some(12),
+                ..Default::default()
+            },
+            resolved_color: ResolvedColorState {
+                hdmi_links: HashMap::from([(conn, HdmiLinkValues { format: 7, bpc: 9 })]),
+                max_bpc: Some(12),
+                ..Default::default()
+            },
+        };
+        let mut snapshot = accepted.clone();
+        snapshot.color_state.hdmi_link = None;
+        snapshot.color_state.max_bpc = None;
+        let mut same = snapshot.clone();
+        same.retain_color_requests(&accepted);
+        assert_eq!(same, accepted);
+
+        let mut changed = snapshot.clone();
+        changed.resolved_color.max_bpc = Some(10);
+        changed.resolved_color.hdmi_links.get_mut(&conn).unwrap().bpc = 8;
+        changed.retain_color_requests(&accepted);
+        assert_eq!(changed.color_state.hdmi_link, None);
+        assert_eq!(changed.color_state.max_bpc, None);
+        accepted.color_state.max_bpc = None;
+        snapshot.retain_color_requests(&accepted);
+        assert_eq!(snapshot.color_state.max_bpc, None);
+    }
+
+    #[test]
     fn hdmi_link_restore_survives_restage_failed_commit_and_detach() {
         use super::*;
         use std::num::NonZeroU32;
@@ -2021,6 +2143,27 @@ mod test {
         assert!(mapping.hdmi_link_originals.is_empty());
         assert_eq!(mapping.hdmi_link_properties(conn, None).unwrap().count(), 0);
         mapping.hdmi_link_originals = originals;
+
+        // After a failed reprobe, even a queued frame must revalidate the depth.
+        let mut queued = explicit.clone();
+        queued.resolved_color.needs_refresh = true;
+        assert_ne!(queued, explicit);
+        assert!(matches!(
+            queued.color_for_request(&mapping, |_, name| Ok((name == "RGB").then_some(17))),
+            Err(Error::UnknownProperty { name: HDMI_BPC, .. })
+        ));
+        let refreshed = queued
+            .color_for_request(&mapping, |id, name| {
+                Ok(match name {
+                    "RGB" if id == prop(4) => Some(17),
+                    "12" if id == prop(5) => Some(67),
+                    _ => None,
+                })
+            })
+            .unwrap();
+        assert_eq!(refreshed.hdmi_links[&conn].bpc, 67);
+        assert_eq!(explicit.resolved_color.hdmi_links[&conn].bpc, 13);
+        assert_eq!(mapping.hdmi_link_originals[&conn], original);
 
         let mut ten = explicit.clone();
         ten.color_state.hdmi_link.as_mut().unwrap().bpc = 10;
