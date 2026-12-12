@@ -1,9 +1,9 @@
 //! Types for configuring the color pipeline of a connector.
 //!
 //! These types describe the wide-gamut / HDR signalling state of a DRM connector, i.e. the
-//! values of the optional `Colorspace`, `HDR_OUTPUT_METADATA`, `NV_HDMI_VSIF_METADATA`
-//! and `max bpc` connector
-//! properties. They are used with [`DrmSurface::use_color_state`](super::DrmSurface::use_color_state)
+//! values of the optional `Colorspace`, `HDR_OUTPUT_METADATA`, `NV_HDMI_VSIF_METADATA`,
+//! `NV_CONNECTOR_COLOR_FORMAT`, `NV_CONNECTOR_OUTPUT_BPC` and `max bpc` properties.
+//! They are used with [`DrmSurface::use_color_state`](super::DrmSurface::use_color_state)
 //! (and the corresponding
 //! [`DrmCompositor::use_color_state`](super::compositor::DrmCompositor::use_color_state)),
 //! which stages the state so that it is applied as part of the *same* atomic commit as the
@@ -246,10 +246,26 @@ impl HdmiVsifMetadata {
     }
 }
 
+/// Pixel encoding requested on the HDMI link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HdmiColorFormat {
+    /// RGB with full chroma resolution.
+    Rgb,
+}
+
+/// An exact HDMI output format and depth, independent of the framebuffer format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HdmiLink {
+    /// Pixel encoding on the wire.
+    pub format: HdmiColorFormat,
+    /// Bits per component on the wire, e.g. 10 or 12.
+    pub bpc: u32,
+}
+
 /// Desired color pipeline configuration of a connector.
 ///
-/// The default value describes plain SDR signalling: default colorspace, no HDR metadata or
-/// vendor-specific InfoFrame, and the `max bpc` property left untouched.
+/// The default value describes plain SDR signalling with no HDR metadata or vendor-specific
+/// InfoFrame. It leaves `max bpc` and unmanaged HDMI link settings untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ConnectorColorState {
     /// The colorimetry to signal via the `Colorspace` property.
@@ -263,6 +279,11 @@ pub struct ConnectorColorState {
     /// `None` clears this property on connectors exposing it. This does not affect vendor
     /// InfoFrames managed internally by the driver, such as the HDMI Forum VSIF.
     pub hdmi_vsif: Option<HdmiVsifMetadata>,
+    /// Exact `NV_CONNECTOR_COLOR_FORMAT` and `NV_CONNECTOR_OUTPUT_BPC` settings.
+    ///
+    /// `Some` requires both enum values on every connector. `None` leaves unmanaged
+    /// settings untouched or restores the pair in effect before the first override.
+    pub hdmi_link: Option<HdmiLink>,
     /// The maximum bits per component to allow on the link via the `max bpc` property.
     ///
     /// `None` leaves the property at its current value.

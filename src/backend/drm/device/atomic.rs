@@ -24,11 +24,24 @@ type OldState = (
     Vec<(plane::Handle, PropertyValueSet)>,
 );
 
+pub(crate) const HDMI_FORMAT: &str = "NV_CONNECTOR_COLOR_FORMAT";
+pub(crate) const HDMI_BPC: &str = "NV_CONNECTOR_OUTPUT_BPC";
+
+/// Both values are connector-specific enum IDs, including the ID for a numeric depth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HdmiLinkValues {
+    pub format: u64,
+    pub bpc: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PropMapping {
     pub connectors: HashMap<connector::Handle, HashMap<String, property::Handle>>,
     pub crtcs: HashMap<crtc::Handle, HashMap<String, property::Handle>>,
     pub planes: HashMap<plane::Handle, HashMap<String, property::Handle>>,
+    // Only committed overrides own a link. Keep the original pair across property
+    // rescans and inactive surface drops until a real commit restores it.
+    pub hdmi_link_originals: HashMap<connector::Handle, HdmiLinkValues>,
 }
 
 impl PropMapping {
@@ -46,6 +59,33 @@ impl PropMapping {
                 name,
             })
             .copied()
+    }
+
+    pub(crate) fn hdmi_link_handles(
+        &self,
+        conn: connector::Handle,
+    ) -> Result<(property::Handle, property::Handle), Error> {
+        Ok((
+            self.conn_prop_handle(conn, HDMI_FORMAT)?,
+            self.conn_prop_handle(conn, HDMI_BPC)?,
+        ))
+    }
+
+    pub(crate) fn hdmi_link_properties(
+        &self,
+        conn: connector::Handle,
+        requested: Option<&HdmiLinkValues>,
+    ) -> Result<impl Iterator<Item = (&'static str, property::Handle, property::Value<'static>)>, Error> {
+        let pair = if let Some(link) = requested.or_else(|| self.hdmi_link_originals.get(&conn)) {
+            let (format, bpc) = self.hdmi_link_handles(conn)?;
+            Some([
+                (HDMI_FORMAT, format, property::Value::Unknown(link.format)),
+                (HDMI_BPC, bpc, property::Value::Unknown(link.bpc)),
+            ])
+        } else {
+            None
+        };
+        Ok(pair.into_iter().flatten())
     }
 
     pub(crate) fn crtc_prop_handle(
@@ -261,6 +301,7 @@ impl AtomicDrmDevice {
                     source,
                 })
             })?;
+        prop_mapping.hdmi_link_originals.clear();
 
         Ok(())
     }
@@ -281,7 +322,10 @@ fn connector_reset_properties(
         .conn_prop_handle(conn, "NV_HDMI_VSIF_METADATA")
         .ok()
         .map(|prop| (prop, property::Value::Blob(0)));
-    Ok(std::iter::once(crtc).chain(vsif))
+    let link = mapping
+        .hdmi_link_properties(conn, None)?
+        .map(|(_, prop, value)| (prop, value));
+    Ok(std::iter::once(crtc).chain(vsif).chain(link))
 }
 
 impl Drop for AtomicDrmDevice {
@@ -355,6 +399,44 @@ mod tests {
                 (vsif_prop, property::Value::Blob(0)),
             ]
         );
+    }
+
+    #[test]
+    fn device_reset_restores_only_committed_hdmi_links() {
+        let conn = connector::Handle::from(NonZeroU32::new(10).unwrap());
+        let prop = |id| property::Handle::from(NonZeroU32::new(id).unwrap());
+        let mut mapping = PropMapping::default();
+        mapping.connectors.insert(
+            conn,
+            HashMap::from([
+                ("CRTC_ID".into(), prop(20)),
+                (HDMI_FORMAT.into(), prop(21)),
+                (HDMI_BPC.into(), prop(22)),
+            ]),
+        );
+        let reset = |mapping: &PropMapping| {
+            connector_reset_properties(mapping, conn)
+                .unwrap()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reset(&mapping), [(prop(20), property::Value::CRTC(None))]);
+
+        // A surface dropped on an inactive VT cannot restore the link itself.
+        let original = HdmiLinkValues { format: 51, bpc: 37 };
+        mapping.hdmi_link_originals.insert(conn, original);
+        assert_eq!(
+            reset(&mapping),
+            [
+                (prop(20), property::Value::CRTC(None)),
+                (prop(21), property::Value::Unknown(51)),
+                (prop(22), property::Value::Unknown(37)),
+            ]
+        );
+        // Building a reset request does not consume the saved values.
+        assert_eq!(mapping.hdmi_link_originals[&conn], original);
+        mapping.connectors.get_mut(&conn).unwrap().remove(HDMI_FORMAT);
+        assert!(connector_reset_properties(&mapping, conn).is_err());
+        assert_eq!(mapping.hdmi_link_originals[&conn], original);
     }
 
     #[test]

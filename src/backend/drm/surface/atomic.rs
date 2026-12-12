@@ -17,7 +17,9 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use crate::backend::drm::color::{self, Colorspace, ConnectorColorState, HdmiVsifMetadata};
+use crate::backend::drm::color::{
+    self, Colorspace, ConnectorColorState, HdmiColorFormat, HdmiLink, HdmiVsifMetadata,
+};
 use crate::backend::drm::error::{AccessError, atomic_test_error};
 use crate::utils::{Coordinate, Rectangle, Transform};
 use crate::{
@@ -26,7 +28,7 @@ use crate::{
         drm::{
             DrmDeviceFd,
             device::DrmDeviceInternal,
-            device::atomic::{PropMapping, map_props},
+            device::atomic::{HDMI_BPC, HDMI_FORMAT, HdmiLinkValues, PropMapping, map_props},
             error::Error,
             plane_type,
         },
@@ -82,6 +84,8 @@ pub struct ResolvedColorState {
     /// Raw value of the requested colorspace per connector. Connectors without a
     /// `Colorspace` property (only permitted for [`Colorspace::Default`]) are absent.
     colorspace_values: HashMap<connector::Handle, u64>,
+    /// Only explicit requests have entries. Restores depend on what actually committed.
+    hdmi_links: HashMap<connector::Handle, HdmiLinkValues>,
     /// The `HDR_OUTPUT_METADATA` blob; `Blob(0)` when no metadata is signalled.
     hdr_blob: property::Value<'static>,
     /// Owned `NV_HDMI_VSIF_METADATA` blob; absent means clear the property.
@@ -94,6 +98,7 @@ impl Default for ResolvedColorState {
     fn default() -> Self {
         ResolvedColorState {
             colorspace_values: HashMap::new(),
+            hdmi_links: HashMap::new(),
             hdr_blob: property::Value::Blob(0),
             hdmi_vsif_blob: None,
             max_bpc: None,
@@ -121,13 +126,14 @@ pub struct State {
 impl PartialEq for State {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        // `resolved_color` is derived from `color_state` (and owns the metadata blob), so like
-        // the mode blob it is excluded from the comparison.
+        // A hardware snapshot can still have an owned link awaiting restoration even
+        // when it has no staged HdmiLink. Blob IDs are irrelevant to this comparison.
         self.active == other.active
             && self.mode == other.mode
             && self.vrr == other.vrr
             && self.connectors == other.connectors
             && self.color_state == other.color_state
+            && self.resolved_color.hdmi_links == other.resolved_color.hdmi_links
     }
 }
 
@@ -192,24 +198,38 @@ impl State {
         //
         // If they don't match, `commit_pending` will return true and they will be changed on the next `commit`.
         let mut current_connectors = HashSet::new();
+        let mut resolved_color = ResolvedColorState::default();
         // make sure the mapping is up to date
         map_props(fd, res_handles.connectors(), &mut prop_mapping.connectors)?;
         for conn in res_handles.connectors() {
             let crtc_prop = prop_mapping.conn_prop_handle(*conn, "CRTC_ID")?;
-            if let (Ok(crtc_prop_info), Ok(props)) = (fd.get_property(crtc_prop), fd.get_properties(*conn)) {
-                let (ids, vals) = props.as_props_and_values();
-                for (&id, &val) in ids.iter().zip(vals.iter()) {
-                    if id == crtc_prop {
-                        if let property::Value::CRTC(Some(conn_crtc)) =
-                            crtc_prop_info.value_type().convert_value(val)
-                        {
-                            if conn_crtc == crtc {
-                                current_connectors.insert(*conn);
-                            }
-                        }
-                        break;
-                    }
+            let owned = prop_mapping.hdmi_link_originals.contains_key(conn);
+            let props = match fd.get_properties(*conn) {
+                Ok(props) => props,
+                Err(_) if !owned => continue,
+                // Losing a managed connector here would skip its restore on detach.
+                Err(source) => {
+                    return Err(Error::Access(AccessError {
+                        errmsg: "Failed to read managed HDMI connector",
+                        dev: fd.dev_path(),
+                        source,
+                    }));
                 }
+            };
+            let (ids, values) = props.as_props_and_values();
+            let crtc_id = u64::from(property::Value::CRTC(Some(crtc)));
+            if !ids
+                .iter()
+                .zip(values)
+                .any(|(&id, &val)| id == crtc_prop && val == crtc_id)
+            {
+                continue;
+            }
+            current_connectors.insert(*conn);
+            // A foreign non-Auto pair must survive ordinary SDR commits.
+            if owned {
+                let link = read_hdmi_link(prop_mapping, *conn, ids, values)?;
+                resolved_color.hdmi_links.insert(*conn, link);
             }
         }
 
@@ -318,10 +338,25 @@ impl State {
             vrr: vrr.unwrap_or(false),
             connectors: current_connectors,
             color_state,
-            // We don't own the current metadata blob (if any), so don't reference it here;
-            // requests are only ever built from the pending state anyway.
-            resolved_color: ResolvedColorState::default(),
+            // We don't own any metadata blobs read back from the kernel.
+            resolved_color,
         })
+    }
+
+    fn resolve_color_for(
+        &self,
+        fd: &(impl DevPath + ControlDevice),
+        mapping: &PropMapping,
+        connectors: &HashSet<connector::Handle>,
+    ) -> Result<ResolvedColorState, Error> {
+        resolve_color_state(
+            |prop, name| connector_enum_value(fd, prop, name),
+            mapping,
+            &self.color_state,
+            self.resolved_color.hdr_blob,
+            self.resolved_color.hdmi_vsif_blob.clone(),
+            connectors.iter().copied(),
+        )
     }
 
     fn clear(&mut self) {
@@ -335,14 +370,77 @@ impl State {
     }
 }
 
+// Preparing a request must not take ownership or forget an original, even after a
+// successful TEST_ONLY. Publish this snapshot only when the real commit succeeds.
+fn hdmi_link_originals_after_commit(
+    mapping: &PropMapping,
+    current: &State,
+    pending: &State,
+    mut read: impl FnMut(connector::Handle) -> Result<HdmiLinkValues, Error>,
+) -> Result<HashMap<connector::Handle, HdmiLinkValues>, Error> {
+    let mut originals = mapping.hdmi_link_originals.clone();
+    for &conn in current.connectors.union(&pending.connectors) {
+        if pending.resolved_color.hdmi_links.contains_key(&conn) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = originals.entry(conn) {
+                entry.insert(read(conn)?);
+            }
+        } else {
+            originals.remove(&conn);
+        }
+    }
+    Ok(originals)
+}
+
+fn read_hdmi_link(
+    mapping: &PropMapping,
+    conn: connector::Handle,
+    ids: &[property::Handle],
+    values: &[property::RawValue],
+) -> Result<HdmiLinkValues, Error> {
+    let (format, bpc) = mapping.hdmi_link_handles(conn)?;
+    let raw = |prop, name| {
+        ids.iter()
+            .zip(values)
+            .find_map(|(&id, &value)| (id == prop).then_some(value))
+            .ok_or(Error::UnknownProperty {
+                handle: conn.into(),
+                name,
+            })
+    };
+    Ok(HdmiLinkValues {
+        format: raw(format, HDMI_FORMAT)?,
+        bpc: raw(bpc, HDMI_BPC)?,
+    })
+}
+
+fn connector_enum_value(
+    fd: &(impl DevPath + ControlDevice),
+    prop: property::Handle,
+    name: &str,
+) -> Result<Option<u64>, Error> {
+    let info = fd.get_property(prop).map_err(|source| AccessError {
+        errmsg: "Failed to query connector enum property",
+        dev: fd.dev_path(),
+        source,
+    })?;
+    let ValueType::Enum(values) = info.value_type() else {
+        return Ok(None);
+    };
+    let (_, entries) = values.values();
+    Ok(entries
+        .iter()
+        .find(|e| e.name().to_bytes() == name.as_bytes())
+        .map(|e| e.value()))
+}
+
 /// Resolves the given color state against the actual properties of `connectors`.
 ///
 /// Fails with [`Error::UnknownProperty`] if the state requests something a connector has no
-/// property for (a non-default colorspace, HDR metadata, HDMI VSIF or a `max bpc` value). Connectors
+/// property for (a non-default colorspace, HDR metadata, HDMI VSIF, HDMI link or `max bpc`). Connectors
 /// missing a property that isn't actively used are simply skipped, so plain SDR state
 /// resolves successfully on any connector.
-fn resolve_color_state<A: DevPath + ControlDevice>(
-    fd: &A,
+fn resolve_color_state(
+    mut enum_value: impl FnMut(property::Handle, &str) -> Result<Option<u64>, Error>,
     prop_mapping: &PropMapping,
     color_state: &ConnectorColorState,
     hdr_blob: property::Value<'static>,
@@ -350,61 +448,45 @@ fn resolve_color_state<A: DevPath + ControlDevice>(
     connectors: impl IntoIterator<Item = connector::Handle>,
 ) -> Result<ResolvedColorState, Error> {
     let mut resolved = ResolvedColorState {
-        colorspace_values: HashMap::new(),
         hdr_blob,
         hdmi_vsif_blob,
         max_bpc: color_state.max_bpc.map(u64::from),
+        ..Default::default()
     };
 
     // `Colorspace::Unknown` is a readback-only value and cannot be requested.
     let colorspace_name = color_state.colorspace.kernel_name();
 
     for conn in connectors {
-        if colorspace_name.is_none() {
-            return Err(Error::UnknownProperty {
-                handle: conn.into(),
-                name: "Colorspace",
-            });
-        }
-
-        match prop_mapping.conn_prop_handle(conn, "Colorspace") {
-            Ok(prop) => {
-                let info = fd.get_property(prop).map_err(|source| {
-                    Error::Access(AccessError {
-                        errmsg: "Failed to query Colorspace property",
-                        dev: fd.dev_path(),
-                        source,
-                    })
-                })?;
-                let value = if let property::ValueType::Enum(values) = info.value_type() {
-                    let (_, enums) = values.values();
-                    enums
-                        .iter()
-                        .find(|e| e.name().to_str().ok() == colorspace_name)
-                        .map(|e| e.value())
-                } else {
-                    None
-                };
-                match value {
-                    Some(value) => {
-                        resolved.colorspace_values.insert(conn, value);
-                    }
-                    None if color_state.colorspace == Colorspace::Default => {}
-                    None => {
-                        return Err(Error::UnknownProperty {
-                            handle: conn.into(),
-                            name: "Colorspace",
-                        });
-                    }
-                }
+        let value = match (prop_mapping.conn_prop_handle(conn, "Colorspace"), colorspace_name) {
+            (Ok(prop), Some(name)) => enum_value(prop, name)?,
+            _ => None,
+        };
+        match value {
+            Some(value) => {
+                resolved.colorspace_values.insert(conn, value);
             }
-            Err(_) if color_state.colorspace == Colorspace::Default => {}
-            Err(_) => {
+            None if color_state.colorspace == Colorspace::Default => {}
+            None => {
                 return Err(Error::UnknownProperty {
                     handle: conn.into(),
                     name: "Colorspace",
                 });
             }
+        }
+
+        if let Some(HdmiLink { format, bpc }) = color_state.hdmi_link {
+            let (format_prop, bpc_prop) = prop_mapping.hdmi_link_handles(conn)?;
+            let format_name = match format {
+                HdmiColorFormat::Rgb => "RGB",
+            };
+            let unsupported = |name| Error::UnknownProperty {
+                handle: conn.into(),
+                name,
+            };
+            let format = enum_value(format_prop, format_name)?.ok_or_else(|| unsupported(HDMI_FORMAT))?;
+            let bpc = enum_value(bpc_prop, &bpc.to_string())?.ok_or_else(|| unsupported(HDMI_BPC))?;
+            resolved.hdmi_links.insert(conn, HdmiLinkValues { format, bpc });
         }
 
         if color_state.hdr_metadata.is_some()
@@ -485,7 +567,7 @@ impl AtomicDrmSurface {
         // signalling a previous KMS client might have left on the connectors.
         let color_state = ConnectorColorState::default();
         let resolved_color = resolve_color_state(
-            &*fd,
+            |prop, name| connector_enum_value(&*fd, prop, name),
             &prop_mapping.read().unwrap(),
             &color_state,
             property::Value::Blob(0),
@@ -627,6 +709,7 @@ impl AtomicDrmSurface {
             })
         })?;
 
+        let current = self.state.read().unwrap();
         let mut pending = self.pending.write().unwrap();
 
         // check if the connector can handle the current mode
@@ -655,18 +738,7 @@ impl AtomicDrmSurface {
             connectors.insert(conn);
 
             // resolve the pending color state for the new connector as well
-            let mut resolved_color = pending.resolved_color.clone();
-            resolved_color.colorspace_values.extend(
-                resolve_color_state(
-                    &*self.fd,
-                    &prop_mapping,
-                    &pending.color_state,
-                    resolved_color.hdr_blob,
-                    resolved_color.hdmi_vsif_blob.clone(),
-                    [conn],
-                )?
-                .colorspace_values,
-            );
+            let resolved_color = pending.resolve_color_for(&*self.fd, &prop_mapping, &connectors)?;
 
             let req = AtomicRequest::build_request(
                 &prop_mapping,
@@ -675,7 +747,7 @@ impl AtomicDrmSurface {
                 pending.vrr,
                 Some(&resolved_color),
                 &connectors,
-                [],
+                current.connectors.difference(&connectors),
                 [&plane_state],
             )?;
             self.fd
@@ -708,6 +780,7 @@ impl AtomicDrmSurface {
             return Err(Error::DeviceInactive);
         }
 
+        let current = self.state.read().unwrap();
         let mut pending = self.pending.write().unwrap();
 
         // the test would also prevent this, but the error message is far less helpful
@@ -744,7 +817,7 @@ impl AtomicDrmSurface {
             pending.vrr,
             Some(&pending.resolved_color),
             &connectors,
-            [&conn],
+            current.connectors.difference(&connectors),
             [&plane_state],
         )?;
         self.fd
@@ -764,6 +837,7 @@ impl AtomicDrmSurface {
         // seems to be, lets remove the connector
         pending.connectors.remove(&conn);
         pending.resolved_color.colorspace_values.remove(&conn);
+        pending.resolved_color.hdmi_links.remove(&conn);
 
         Ok(())
     }
@@ -805,14 +879,7 @@ impl AtomicDrmSurface {
             }),
         };
         // re-resolve the pending color state for the new connector set
-        let resolved_color = resolve_color_state(
-            &*self.fd,
-            &prop_mapping,
-            &pending.color_state,
-            pending.resolved_color.hdr_blob,
-            pending.resolved_color.hdmi_vsif_blob.clone(),
-            conns.iter().copied(),
-        )?;
+        let resolved_color = pending.resolve_color_for(&*self.fd, &prop_mapping, &conns)?;
 
         let req = AtomicRequest::build_request(
             &prop_mapping,
@@ -851,6 +918,7 @@ impl AtomicDrmSurface {
             return Err(Error::DeviceInactive);
         }
 
+        let current = self.state.read().unwrap();
         let mut pending = self.pending.write().unwrap();
 
         // check if new config is supported
@@ -884,8 +952,8 @@ impl AtomicDrmSurface {
             Some(new_blob),
             pending.vrr,
             Some(&pending.resolved_color),
-            pending.connectors.iter(),
-            [],
+            &pending.connectors,
+            current.connectors.difference(&pending.connectors),
             [&plane_state],
         )?;
         if let Err(err) = self
@@ -913,13 +981,7 @@ impl AtomicDrmSurface {
         }
 
         let props = self.prop_mapping.read().unwrap();
-        if self
-            .prop_mapping
-            .read()
-            .unwrap()
-            .crtc_prop_handle(self.crtc, "VRR_ENABLED")
-            .is_err()
-        {
+        if props.crtc_prop_handle(self.crtc, "VRR_ENABLED").is_err() {
             return Ok(VrrSupport::NotSupported);
         }
 
@@ -1010,7 +1072,7 @@ impl AtomicDrmSurface {
             value,
             Some(&pending.resolved_color),
             &pending.connectors,
-            &[],
+            current.connectors.difference(&pending.connectors),
             [&plane_config],
         )?;
 
@@ -1217,7 +1279,7 @@ impl AtomicDrmSurface {
 
         let prop_mapping = self.prop_mapping.read().unwrap();
         let resolved = match resolve_color_state(
-            &*self.fd,
+            |prop, name| connector_enum_value(&*self.fd, prop, name),
             &prop_mapping,
             &color_state,
             hdr_blob,
@@ -1309,7 +1371,7 @@ impl AtomicDrmSurface {
     }
 
     pub fn commit_pending(&self) -> bool {
-        *self.pending.read().unwrap() != *self.state.read().unwrap()
+        *self.state.read().unwrap() != *self.pending.read().unwrap()
     }
 
     #[instrument(level = "trace", parent = &self.span, skip(self, planes))]
@@ -1432,54 +1494,39 @@ impl AtomicDrmSurface {
 
         trace!("Testing screen config");
 
-        // test the new config and return the request if it would be accepted by the driver.
-        let prop_mapping = self.prop_mapping.read().unwrap();
-        let req = {
-            let req = AtomicRequest::build_request(
-                &prop_mapping,
+        // Keep ownership changes serialized with device resets and other modesets.
+        let mut prop_mapping = self.prop_mapping.write().unwrap();
+        let originals = hdmi_link_originals_after_commit(&prop_mapping, &current, &pending, |conn| {
+            let props = self.fd.get_properties(conn).map_err(|source| AccessError {
+                errmsg: "Failed to read HDMI link properties",
+                dev: self.fd.dev_path(),
+                source,
+            })?;
+            let (ids, values) = props.as_props_and_values();
+            read_hdmi_link(&prop_mapping, conn, ids, values)
+        })?;
+        let req = AtomicRequest::build_request(
+            &prop_mapping,
+            self.crtc,
+            Some(pending.blob),
+            pending.vrr,
+            Some(&pending.resolved_color),
+            &pending_conns,
+            removed,
+            &*planes,
+        )?;
+        if let Err(err) = self.fd.atomic_commit(
+            AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
+            req.build()?,
+        ) {
+            warn!("New screen configuration invalid!:\n\t{:?}\n\t{}\n", req, err);
+            return Err(atomic_test_error(
                 self.crtc,
-                Some(pending.blob),
-                pending.vrr,
-                Some(&pending.resolved_color),
-                &pending_conns,
-                removed,
-                &*planes,
-            )?;
-
-            if let Err(err) = self.fd.atomic_commit(
-                AtomicCommitFlags::ALLOW_MODESET | AtomicCommitFlags::TEST_ONLY,
-                req.build()?,
-            ) {
-                warn!("New screen configuration invalid!:\n\t{:?}\n\t{}\n", req, err);
-
-                return Err(atomic_test_error(
-                    self.crtc,
-                    self.fd.dev_path(),
-                    "Error testing screen configuration before commit",
-                    err,
-                ));
-            } else {
-                if current.mode != pending.mode {
-                    if let Err(err) = self.fd.destroy_property_blob(current.blob.into()) {
-                        warn!("Failed to destroy old mode property blob: {}", err);
-                    }
-                }
-                // Like the mode blob: once the property moves off the old metadata blob, the
-                // kernel keeps it alive as long as needed, so it's safe to release it now.
-                if current.resolved_color.hdr_blob != pending.resolved_color.hdr_blob {
-                    if let property::Value::Blob(id) = current.resolved_color.hdr_blob {
-                        if id != 0 {
-                            if let Err(err) = self.fd.destroy_property_blob(id) {
-                                warn!("Failed to destroy old HDR metadata property blob: {}", err);
-                            }
-                        }
-                    }
-                }
-
-                // new config
-                req
-            }
-        };
+                self.fd.dev_path(),
+                "Error testing screen configuration before commit",
+                err,
+            ));
+        }
 
         debug!("Setting screen: {:?}", req);
         let result = self
@@ -1510,6 +1557,24 @@ impl AtomicDrmSurface {
             });
 
         if result.is_ok() {
+            prop_mapping.hdmi_link_originals = originals;
+            drop(prop_mapping);
+            // A successful test can still be followed by a failed modeset. Keep the
+            // current mode and HDR blobs valid until the link change actually commits.
+            if current.mode != pending.mode {
+                if let Err(err) = self.fd.destroy_property_blob(current.blob.into()) {
+                    warn!("Failed to destroy old mode property blob: {}", err);
+                }
+            }
+            if current.resolved_color.hdr_blob != pending.resolved_color.hdr_blob {
+                if let property::Value::Blob(id) = current.resolved_color.hdr_blob {
+                    if id != 0 {
+                        if let Err(err) = self.fd.destroy_property_blob(id) {
+                            warn!("Failed to destroy old HDR metadata property blob: {}", err);
+                        }
+                    }
+                }
+            }
             *current = pending.clone();
             for plane in planes.iter() {
                 if plane.config.is_some() {
@@ -1536,6 +1601,7 @@ impl AtomicDrmSurface {
             return Err(Error::DeviceInactive);
         }
 
+        let current = self.state.read().unwrap();
         let mut used_planes = self.used_planes.lock().unwrap();
         let planes = planes.into_iter().collect::<Vec<_>>();
 
@@ -1548,7 +1614,7 @@ impl AtomicDrmSurface {
             &prop_mapping,
             self.crtc,
             None,
-            self.state.read().unwrap().vrr,
+            current.vrr,
             None,
             [],
             [],
@@ -1599,6 +1665,7 @@ impl AtomicDrmSurface {
             return Err(Error::DeviceInactive);
         }
 
+        let mut used_planes = self.used_planes.lock().unwrap();
         let mapping = self.prop_mapping.read().unwrap();
         let mut req = AtomicRequest::new(&mapping);
         req.reset_plane(plane)?;
@@ -1616,7 +1683,7 @@ impl AtomicDrmSurface {
             });
 
         if result.is_ok() {
-            self.used_planes.lock().unwrap().remove(&plane);
+            used_planes.remove(&plane);
         }
 
         result
@@ -1629,22 +1696,22 @@ impl AtomicDrmSurface {
         }
 
         let _guard = self.span.enter();
-        let prop_mapping = self.prop_mapping.read().unwrap();
+        let mut current = self.state.write().unwrap();
+        let mut used_planes = self.used_planes.lock().unwrap();
+        let mut prop_mapping = self.prop_mapping.write().unwrap();
         let mut req = AtomicRequest::new(&prop_mapping);
         // reset all planes we used
-        for plane in self.used_planes.lock().unwrap().iter() {
+        for plane in used_planes.iter() {
             req.reset_plane(*plane)?;
         }
 
         // disable connectors again
-        let current = self.state.read().unwrap();
         for conn in current.connectors.iter() {
             req.reset_connector(*conn)?;
         }
 
         // disable crtc
         req.reset_crtc(self.crtc)?;
-        std::mem::drop(current);
 
         let res = self
             .fd
@@ -1658,8 +1725,11 @@ impl AtomicDrmSurface {
             });
 
         if res.is_ok() {
-            self.used_planes.lock().unwrap().clear();
-            self.state.write().unwrap().clear();
+            for conn in &current.connectors {
+                prop_mapping.hdmi_link_originals.remove(conn);
+            }
+            used_planes.clear();
+            current.clear();
         }
 
         res
@@ -1669,14 +1739,27 @@ impl AtomicDrmSurface {
         &self,
         fd: Option<&B>,
     ) -> Result<(), Error> {
-        *self.state.write().unwrap() = if let Some(fd) = fd {
-            State::current_state(fd, self.crtc, &mut self.prop_mapping.write().unwrap())?
+        let mut current = self.state.write().unwrap();
+        let mut pending = self.pending.write().unwrap();
+        let mut mapping = self.prop_mapping.write().unwrap();
+        let mut snapshot = if let Some(fd) = fd {
+            State::current_state(fd, self.crtc, &mut mapping)?
         } else {
-            State::current_state(&*self.fd, self.crtc, &mut self.prop_mapping.write().unwrap())?
+            State::current_state(&*self.fd, self.crtc, &mut mapping)?
         };
+        if snapshot.connectors == current.connectors
+            && snapshot.resolved_color.hdmi_links == current.resolved_color.hdmi_links
+        {
+            snapshot.color_state.hdmi_link = current.color_state.hdmi_link;
+        }
+        *current = snapshot;
+        // Re-resolve per-connector enum values against the refreshed property mapping.
+        if pending.color_state.hdmi_link.is_some() {
+            pending.resolved_color = pending.resolve_color_for(&*self.fd, &mapping, &pending.connectors)?;
+        }
+        drop(mapping);
 
         // Re-initialize the mode blob which might got lost after suspend/resume
-        let mut pending = self.pending.write().unwrap();
         let blob = self.fd.create_property_blob(&pending.mode).map_err(|source| {
             Error::Access(AccessError {
                 errmsg: "Failed to create Property Blob for mode",
@@ -1809,6 +1892,176 @@ mod test {
     use super::{AtomicDrmSurface, read_crtc_flags};
 
     #[test]
+    fn hdmi_link_resolves_per_connector_and_rejects_incomplete_pairs() {
+        use super::*;
+        use std::num::NonZeroU32;
+
+        let a = connector::Handle::from(NonZeroU32::new(1).unwrap());
+        let b = connector::Handle::from(NonZeroU32::new(2).unwrap());
+        let prop = |id| property::Handle::from(NonZeroU32::new(id).unwrap());
+        let mut mapping = PropMapping::default();
+        for (conn, format, depth) in [(a, 11, 12), (b, 13, 14)] {
+            mapping.connectors.insert(
+                conn,
+                HashMap::from([
+                    ("CRTC_ID".into(), prop(9)),
+                    (HDMI_FORMAT.into(), prop(format)),
+                    (HDMI_BPC.into(), prop(depth)),
+                ]),
+            );
+        }
+        let enums = HashMap::from([
+            ((prop(11), "RGB"), 45),
+            ((prop(12), "10"), 87),
+            ((prop(12), "12"), 23),
+            ((prop(13), "RGB"), 72),
+            ((prop(14), "10"), 33),
+            ((prop(14), "Auto"), 12),
+        ]);
+        let resolve = |mapping: &PropMapping, connectors: &[connector::Handle], bpc| {
+            let color = ConnectorColorState {
+                hdmi_link: Some(HdmiLink {
+                    format: HdmiColorFormat::Rgb,
+                    bpc,
+                }),
+                ..Default::default()
+            };
+            resolve_color_state(
+                |prop, name| Ok(enums.get(&(prop, name)).copied()),
+                mapping,
+                &color,
+                property::Value::Blob(0),
+                None,
+                connectors.iter().copied(),
+            )
+        };
+        let ten = resolve(&mapping, &[a, b], 10).unwrap();
+        assert_eq!(ten.hdmi_links[&a], HdmiLinkValues { format: 45, bpc: 87 });
+        assert_eq!(ten.hdmi_links[&b], HdmiLinkValues { format: 72, bpc: 33 });
+        let color = resolve(&mapping, &[a], 12).unwrap();
+        assert_eq!(color.hdmi_links[&a], HdmiLinkValues { format: 45, bpc: 23 });
+        assert!(matches!(
+            resolve(&mapping, &[a, b], 12),
+            Err(Error::UnknownProperty { name: HDMI_BPC, handle }) if handle == b.into()
+        ));
+        let mut no_rgb = mapping.clone();
+        no_rgb
+            .connectors
+            .get_mut(&a)
+            .unwrap()
+            .insert(HDMI_FORMAT.into(), prop(15));
+        assert!(matches!(
+            resolve(&no_rgb, &[a], 12),
+            Err(Error::UnknownProperty {
+                name: HDMI_FORMAT,
+                ..
+            })
+        ));
+        assert!(matches!(
+            read_hdmi_link(&mapping, a, &[prop(11)], &[45]),
+            Err(Error::UnknownProperty { name: HDMI_BPC, .. })
+        ));
+
+        let crtc = crtc::Handle::from(NonZeroU32::new(3).unwrap());
+        for missing in [HDMI_FORMAT, HDMI_BPC] {
+            let mut partial = mapping.clone();
+            partial.connectors.get_mut(&a).unwrap().remove(missing);
+            assert!(
+                matches!(resolve(&partial, &[a], 12), Err(Error::UnknownProperty { name, .. }) if name == missing)
+            );
+            let mut req = AtomicRequest::new(&partial);
+            req.set_connector(a, crtc, Some(&ResolvedColorState::default()))
+                .unwrap();
+            assert!(req.set_connector(a, crtc, Some(&color)).is_err());
+            partial.hdmi_link_originals.insert(a, color.hdmi_links[&a]);
+            assert!(AtomicRequest::new(&partial).reset_connector(a).is_err());
+        }
+    }
+
+    #[test]
+    fn hdmi_link_restore_survives_restage_failed_commit_and_detach() {
+        use super::*;
+        use std::num::NonZeroU32;
+
+        let conn = connector::Handle::from(NonZeroU32::new(1).unwrap());
+        let crtc = crtc::Handle::from(NonZeroU32::new(2).unwrap());
+        let prop = |id| property::Handle::from(NonZeroU32::new(id).unwrap());
+        let mut mapping = PropMapping::default();
+        mapping.connectors.insert(
+            conn,
+            HashMap::from([
+                ("CRTC_ID".into(), prop(3)),
+                (HDMI_FORMAT.into(), prop(4)),
+                (HDMI_BPC.into(), prop(5)),
+            ]),
+        );
+        let original = read_hdmi_link(&mapping, conn, &[prop(5), prop(3), prop(4)], &[31, 2, 57]).unwrap();
+        assert_eq!(original, HdmiLinkValues { format: 57, bpc: 31 });
+        let sdr = State {
+            active: true,
+            mode: Mode::from(drm_ffi::drm_mode_modeinfo::default()),
+            blob: property::Value::Blob(400),
+            vrr: false,
+            connectors: HashSet::from([conn]),
+            color_state: ConnectorColorState::default(),
+            resolved_color: ResolvedColorState::default(),
+        };
+        let mut explicit = sdr.clone();
+        explicit.color_state.hdmi_link = Some(HdmiLink {
+            format: HdmiColorFormat::Rgb,
+            bpc: 12,
+        });
+        explicit
+            .resolved_color
+            .hdmi_links
+            .insert(conn, HdmiLinkValues { format: 17, bpc: 13 });
+        assert_ne!(sdr, explicit);
+        let originals =
+            hdmi_link_originals_after_commit(&mapping, &sdr, &explicit, |_| Ok(original)).unwrap();
+        assert!(mapping.hdmi_link_originals.is_empty());
+        assert_eq!(mapping.hdmi_link_properties(conn, None).unwrap().count(), 0);
+        mapping.hdmi_link_originals = originals;
+
+        let mut ten = explicit.clone();
+        ten.color_state.hdmi_link.as_mut().unwrap().bpc = 10;
+        ten.resolved_color.hdmi_links.get_mut(&conn).unwrap().bpc = 99;
+        let no_read = |_| panic!("must not snapshot a forced link");
+        mapping.hdmi_link_originals =
+            hdmi_link_originals_after_commit(&mapping, &explicit, &ten, no_read).unwrap();
+        assert_eq!(mapping.hdmi_link_originals[&conn], original);
+        // An unsuccessful real commit leaves the old snapshot in force for a retry.
+        let restored = hdmi_link_originals_after_commit(&mapping, &ten, &sdr, no_read).unwrap();
+        assert!(restored.is_empty());
+        assert_eq!(mapping.hdmi_link_originals[&conn], original);
+        let mut snapshot = ten.clone();
+        snapshot.color_state.hdmi_link = None;
+        assert_ne!(snapshot, sdr);
+
+        let mut exit = AtomicRequest::new(&mapping);
+        exit.set_connector(conn, crtc, Some(&sdr.resolved_color)).unwrap();
+        let mut detach = AtomicRequest::new(&mapping);
+        detach.reset_connector(conn).unwrap();
+        let mut flip = AtomicRequest::new(&mapping);
+        flip.set_connector(conn, crtc, None).unwrap();
+        #[cfg(debug_assertions)]
+        for (name, raw) in [(HDMI_FORMAT, 57), (HDMI_BPC, 31)] {
+            assert_eq!(exit.connector_props[&conn][name], property::Value::Unknown(raw));
+            assert_eq!(detach.connector_props[&conn][name], property::Value::Unknown(raw));
+            assert!(!flip.connector_props[&conn].contains_key(name));
+        }
+        assert!(exit.build().is_ok() && detach.build().is_ok() && flip.build().is_ok());
+        let mut detached = ten.clone();
+        detached.clear();
+        assert!(
+            hdmi_link_originals_after_commit(&mapping, &ten, &detached, no_read)
+                .unwrap()
+                .is_empty()
+        );
+        mapping.hdmi_link_originals = restored;
+        assert_eq!(mapping.hdmi_link_properties(conn, None).unwrap().count(), 0);
+    }
+
+    #[test]
     #[cfg(debug_assertions)]
     fn color_test_uses_supplied_framebuffer_plane_resets_and_gamma_reset() {
         use std::num::NonZeroU32;
@@ -1844,6 +2097,8 @@ mod test {
                 "Colorspace",
                 "HDR_OUTPUT_METADATA",
                 "NV_HDMI_VSIF_METADATA",
+                HDMI_FORMAT,
+                HDMI_BPC,
             ]),
         );
         mapping
@@ -1877,8 +2132,12 @@ mod test {
             color_state: ConnectorColorState::default(),
             resolved_color: ResolvedColorState::default(),
         };
+        mapping
+            .hdmi_link_originals
+            .insert(detached, HdmiLinkValues { format: 71, bpc: 61 });
         let candidate = ResolvedColorState {
             colorspace_values: HashMap::from([(conn, 9)]),
+            hdmi_links: HashMap::from([(conn, HdmiLinkValues { format: 21, bpc: 39 })]),
             hdr_blob: property::Value::Blob(401),
             ..Default::default()
         };
@@ -1923,6 +2182,19 @@ mod test {
             req.connector_props[&conn]["NV_HDMI_VSIF_METADATA"],
             property::Value::Blob(0)
         );
+        assert_eq!(
+            req.connector_props[&conn][HDMI_FORMAT],
+            property::Value::Unknown(21)
+        );
+        assert_eq!(req.connector_props[&conn][HDMI_BPC], property::Value::Unknown(39));
+        assert_eq!(
+            req.connector_props[&detached][HDMI_FORMAT],
+            property::Value::Unknown(71)
+        );
+        assert_eq!(
+            req.connector_props[&detached][HDMI_BPC],
+            property::Value::Unknown(61)
+        );
         assert_eq!(req.crtc_props[&crtc]["MODE_ID"], pending.blob);
         assert_eq!(
             req.connector_props[&detached]["CRTC_ID"],
@@ -1948,26 +2220,13 @@ mod test {
 
     #[test]
     fn vsif_requires_property_on_every_connector() {
-        use std::{
-            fs::File,
-            num::NonZeroU32,
-            os::fd::{AsFd, BorrowedFd},
-        };
+        use std::num::NonZeroU32;
 
         use super::*;
 
-        // No DRM ioctls should be needed to reject a missing property, or to leave an
-        // unsupported optional property disabled.
-        struct NoDrmDevice(File);
-        impl AsFd for NoDrmDevice {
-            fn as_fd(&self) -> BorrowedFd<'_> {
-                self.0.as_fd()
-            }
+        fn no_enum(_: property::Handle, _: &str) -> Result<Option<u64>, Error> {
+            panic!("no enum property should be queried")
         }
-        impl drm::Device for NoDrmDevice {}
-        impl ControlDevice for NoDrmDevice {}
-
-        let fd = NoDrmDevice(File::open("/dev/null").unwrap());
         let conn = connector::Handle::from(NonZeroU32::new(10).unwrap());
         let other = connector::Handle::from(NonZeroU32::new(11).unwrap());
         let prop = property::Handle::from(NonZeroU32::new(20).unwrap());
@@ -1980,10 +2239,12 @@ mod test {
             hdmi_vsif: Some(HdmiVsifMetadata::low_latency_dolby_vision()),
             ..Default::default()
         };
-        assert!(resolve_color_state(&fd, &mapping, &color, property::Value::Blob(0), None, [conn]).is_ok());
+        assert!(
+            resolve_color_state(no_enum, &mapping, &color, property::Value::Blob(0), None, [conn]).is_ok()
+        );
         assert!(matches!(
             resolve_color_state(
-                &fd,
+                no_enum,
                 &mapping,
                 &color,
                 property::Value::Blob(0),
@@ -1997,7 +2258,7 @@ mod test {
         ));
         assert!(
             resolve_color_state(
-                &fd,
+                no_enum,
                 &mapping,
                 &ConnectorColorState::default(),
                 property::Value::Blob(0),
@@ -2173,6 +2434,12 @@ impl<'a> AtomicRequest<'a> {
             {
                 connector_props.insert("NV_HDMI_VSIF_METADATA", color.hdmi_vsif_value());
             }
+            for (name, _, value) in self
+                .mapping
+                .hdmi_link_properties(conn, color.hdmi_links.get(&conn))?
+            {
+                connector_props.insert(name, value);
+            }
             if let Some(max_bpc) = color.max_bpc {
                 if self.mapping.conn_prop_handle(conn, "max bpc").is_ok() {
                     connector_props.insert("max bpc", property::Value::UnsignedRange(max_bpc));
@@ -2200,6 +2467,9 @@ impl<'a> AtomicRequest<'a> {
             .is_ok()
         {
             connector_props.insert("NV_HDMI_VSIF_METADATA", property::Value::Blob(0));
+        }
+        for (name, _, value) in self.mapping.hdmi_link_properties(conn, None)? {
+            connector_props.insert(name, value);
         }
         Ok(())
     }
@@ -2432,6 +2702,12 @@ impl<'a> AtomicRequest<'a> {
             if let Ok(prop) = self.mapping.conn_prop_handle(conn, "NV_HDMI_VSIF_METADATA") {
                 self.request.add_property(conn, prop, color.hdmi_vsif_value());
             }
+            for (_, prop, value) in self
+                .mapping
+                .hdmi_link_properties(conn, color.hdmi_links.get(&conn))?
+            {
+                self.request.add_property(conn, prop, value);
+            }
             if let Some(max_bpc) = color.max_bpc {
                 if let Ok(prop) = self.mapping.conn_prop_handle(conn, "max bpc") {
                     self.request
@@ -2459,6 +2735,9 @@ impl<'a> AtomicRequest<'a> {
         }
         if let Ok(prop) = self.mapping.conn_prop_handle(conn, "NV_HDMI_VSIF_METADATA") {
             self.request.add_property(conn, prop, property::Value::Blob(0));
+        }
+        for (_, prop, value) in self.mapping.hdmi_link_properties(conn, None)? {
+            self.request.add_property(conn, prop, value);
         }
         Ok(())
     }
