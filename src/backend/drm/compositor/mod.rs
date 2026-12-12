@@ -164,7 +164,7 @@ use crate::{
         renderer::{
             Bind, Color32F, DebugFlags, PresentationMode, Renderer, RendererSuper, Texture,
             buffer_y_inverted,
-            damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
+            damage::{Error as OutputDamageTrackerError, OutputDamageTracker, RenderOutputResult},
             element::{
                 Element, Id, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
                 RenderElementStates, RenderingReason, UnderlyingStorage, WeakId,
@@ -2213,6 +2213,47 @@ where
         R: Renderer + Bind<Dmabuf>,
         R::TextureId: Texture + 'static,
     {
+        self.render_frame_with_composition(
+            renderer,
+            elements,
+            clear_color,
+            frame_flags,
+            presentation_mode,
+            |tracker, renderer, target, age, elements, clear| {
+                tracker.render_output(renderer, target, age, elements, clear)
+            },
+        )
+    }
+
+    /// Like [`Self::render_frame`], with a custom composition pass for the primary plane.
+    ///
+    /// The callback runs only when a swapchain buffer is needed, after plane assignment.
+    /// Render the supplied elements with the supplied tracker and buffer age. A post-processing
+    /// pass must update the same damage on the target and return its final completion fence
+    /// together with the original element states.
+    #[profiling::function]
+    pub fn render_frame_with_composition<'a, R, E>(
+        &mut self,
+        renderer: &mut R,
+        elements: &'a [E],
+        clear_color: impl Into<Color32F>,
+        frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
+        compose: impl for<'d> FnOnce(
+            &'d mut OutputDamageTracker,
+            &mut R,
+            &mut R::Framebuffer<'_>,
+            usize,
+            &[DrmRenderElements<'a, R, E>],
+            Color32F,
+        )
+            -> Result<RenderOutputResult<'d>, OutputDamageTrackerError<R::Error>>,
+    ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
+    where
+        E: RenderElement<R>,
+        R: Renderer + Bind<Dmabuf>,
+        R::TextureId: Texture + 'static,
+    {
         let mut clear_color = clear_color.into();
 
         if !self.surface.is_active() {
@@ -2848,9 +2889,14 @@ where
             let mut framebuffer = renderer
                 .bind(&mut dmabuf)
                 .map_err(|err| RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)))?;
-            let render_res =
-                self.damage_tracker
-                    .render_output(renderer, &mut framebuffer, age, &elements, clear_color);
+            let render_res = compose(
+                &mut self.damage_tracker,
+                renderer,
+                &mut framebuffer,
+                age,
+                &elements,
+                clear_color,
+            );
 
             // restore the renderer debug flags
             renderer.set_debug_flags(renderer_debug_flags);
