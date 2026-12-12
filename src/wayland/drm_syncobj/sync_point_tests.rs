@@ -36,7 +36,7 @@ struct SyncFiles {
 
 impl SyncFiles {
     fn new() -> Result<Self, String> {
-        let instance = Instance::new(Version::VERSION_1_2, None).map_err(|err| err.to_string())?;
+        let instance = Instance::new_for_test(Version::VERSION_1_2).map_err(|err| err.to_string())?;
         let devices = PhysicalDevice::enumerate(&instance).map_err(|err| err.to_string())?;
         let mut errors = Vec::new();
         for physical in devices {

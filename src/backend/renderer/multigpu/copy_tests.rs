@@ -67,7 +67,7 @@ fn vulkan() -> Option<crate::backend::renderer::vulkan::VulkanRenderer> {
     use crate::backend::renderer::vulkan::VulkanRenderer;
     use crate::backend::vulkan::{Instance, PhysicalDevice, version::Version};
     let result = (|| -> Result<_, String> {
-        let instance = Instance::new(Version::VERSION_1_3, None).map_err(|err| err.to_string())?;
+        let instance = Instance::new_for_test(Version::VERSION_1_3).map_err(|err| err.to_string())?;
         let devices = PhysicalDevice::enumerate(&instance).map_err(|err| err.to_string())?;
         for device in devices {
             if let Ok(renderer) = VulkanRenderer::new(&device) {

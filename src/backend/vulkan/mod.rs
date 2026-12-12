@@ -163,6 +163,18 @@ impl Instance {
         unsafe { Self::with_extensions(max_version, app_info, &[]) }
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_for_test(max_version: Version) -> Result<Self, InstanceError> {
+        use std::sync::Mutex;
+
+        // Both extension enumeration and vkCreateInstance can enter the NVIDIA ICD's
+        // negotiation hook while another test is still initializing its dispatch table.
+        // Serialize just this setup, keeping each test's instance and device independent.
+        static INIT: Mutex<()> = Mutex::new(());
+        let _guard = INIT.lock().unwrap();
+        Self::new(max_version, None)
+    }
+
     /// Creates a new [`Instance`] with some additionally specified extensions.
     ///
     /// # Safety

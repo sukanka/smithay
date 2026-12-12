@@ -8,7 +8,7 @@ use crate::backend::vulkan::Instance;
 
 pub(super) fn renderer() -> Option<VulkanRenderer> {
     let result = (|| {
-        let instance = Instance::new(Version::VERSION_1_3, None).map_err(|err| err.to_string())?;
+        let instance = Instance::new_for_test(Version::VERSION_1_3).map_err(|err| err.to_string())?;
         let devices = PhysicalDevice::enumerate(&instance).map_err(|err| err.to_string())?;
         let mut errors = Vec::new();
         for device in devices {
