@@ -27,8 +27,8 @@ use std::sync::Arc;
 use drm::control::{Device as ControlDevice, RawResourceHandle, from_u32, plane, property};
 
 use super::DrmDeviceFd;
-use crate::backend::allocator::Fourcc;
 use super::error::{AccessError, Error};
+use crate::backend::allocator::Fourcc;
 use crate::utils::DevPath;
 
 use tracing::trace;
@@ -564,6 +564,10 @@ impl ScanoutColorTransform {
     /// into a matrix, and is folded into a decode LUT when that keeps the LUT's output within
     /// \[0, 1\]. Among all working assignments the one using the fewest LUTs is picked, as
     /// named curves are exact and cheap.
+    /// For already-linear input, equal-cost assignments prefer a later matrix and keep the
+    /// gain with it where possible, avoiding an earlier format-conversion matrix or a
+    /// separate multiplier. Mandatory 1D LUTs disable this preference because their bounded
+    /// input may require an earlier normalization. Placement still requires hardware validation.
     ///
     /// Unused operations are bypassed; operations without a `BYPASS` property are programmed
     /// to an identity where possible (matrix, multiplier, 1D LUT). Pipelines with other
@@ -626,7 +630,22 @@ impl ScanoutColorTransform {
         };
         let mut best = None;
         let mut current = Vec::with_capacity(pipeline.ops.len());
-        plan_ops(&pipeline.ops, effective, stages, 0, &mut current, &mut best);
+        // A mandatory identity LUT clamps values outside [0, 1]. Keep the existing early
+        // normalization in that case, rather than moving it past the LUT for linear HDR.
+        let prefer_late_linear = self.decode.is_none()
+            && !pipeline
+                .ops
+                .iter()
+                .any(|op| !op.bypassable && matches!(op.kind, ColorOpKind::Lut1D { .. }));
+        plan_ops(
+            &pipeline.ops,
+            effective,
+            stages,
+            prefer_late_linear,
+            0,
+            &mut current,
+            &mut best,
+        );
         best.map(|(_, plan)| plan)
     }
 }
@@ -674,6 +693,7 @@ fn plan_ops(
     ops: &[ColorOp],
     effective: &[bool],
     stages: PendingStages,
+    prefer_late_linear: bool,
     cost: u32,
     current: &mut Vec<OpPlan>,
     best: &mut Option<(u32, Vec<OpPlan>)>,
@@ -688,21 +708,34 @@ fn plan_ops(
         return;
     };
     let (is_effective, rest_effective) = effective.split_first().unwrap_or((&true, &[]));
-    for (plan, next, op_cost) in op_options(op, stages) {
+    for (plan, next, op_cost) in op_options(op, stages, prefer_late_linear) {
         // An op without effect may only be programmed in ways that place no stage.
         if !is_effective && next != stages {
             continue;
         }
         current.push(plan);
-        plan_ops(rest, rest_effective, next, cost + op_cost, current, best);
+        plan_ops(
+            rest,
+            rest_effective,
+            next,
+            prefer_late_linear,
+            cost + op_cost,
+            current,
+            best,
+        );
         current.pop();
     }
 }
 
 /// The ways a single op can be programmed given the pending stages, as (plan, remaining
-/// stages, cost), placing stages before bypassing so that equal-cost plans use the earliest
-/// ops.
-fn op_options(op: &ColorOp, stages: PendingStages) -> Vec<(OpPlan, PendingStages, u32)> {
+/// stages, cost). Stages normally precede bypassing, except linear-input matrices and gains
+/// prefer later placement. Backtracking still finds an earlier placement if required by the
+/// remaining stages, and LUT cost takes precedence over this traversal order.
+fn op_options(
+    op: &ColorOp,
+    stages: PendingStages,
+    prefer_late_linear: bool,
+) -> Vec<(OpPlan, PendingStages, u32)> {
     let mut options = Vec::with_capacity(2);
     match &op.kind {
         ColorOpKind::Curve1D { supported } => {
@@ -807,6 +840,12 @@ fn op_options(op: &ColorOp, stages: PendingStages) -> Vec<(OpPlan, PendingStages
                 options.push((OpPlan::Bypass, stages, 0));
             }
         }
+    }
+    if prefer_late_linear && matches!(op.kind, ColorOpKind::Ctm3x4 | ColorOpKind::Multiplier) {
+        // Try leaving the stages pending before consuming them. Delaying multipliers too
+        // lets a later matrix fold in the gain, rather than enabling a separate gain block
+        // (which may be implemented using an input LUT, incompatible with FP16 buffers).
+        options.reverse();
     }
     options
 }
@@ -920,6 +959,71 @@ pub struct ResolvedColorPipeline {
     /// `Some(true)` if this carries a post-blend encode on the CRTC, `Some(false)` if it
     /// resets the CRTC gamma LUT.
     post_blend: Option<bool>,
+}
+
+/// Retains immutable base + CRTC gamma combinations across frames. Strong identities
+/// prevent blob or allocation address reuse from aliasing an earlier combination; the
+/// small bound also limits how many obsolete pipelines and LUTs can remain alive.
+#[derive(Debug, Default)]
+pub(super) struct GammaPipelineCache {
+    entries: Vec<GammaPipelineEntry>,
+}
+
+#[derive(Debug)]
+struct GammaPipelineEntry {
+    base: Option<Arc<ResolvedColorPipeline>>,
+    crtc: RawResourceHandle,
+    property: property::Handle,
+    lut: Option<Arc<OwnedBlob>>,
+    resolved: Arc<ResolvedColorPipeline>,
+}
+
+impl GammaPipelineCache {
+    const CAPACITY: usize = 8;
+
+    pub(super) fn resolve(
+        &mut self,
+        base: Option<&Arc<ResolvedColorPipeline>>,
+        crtc: RawResourceHandle,
+        property: property::Handle,
+        lut: Option<&Arc<OwnedBlob>>,
+    ) -> Arc<ResolvedColorPipeline> {
+        fn same<T>(a: Option<&Arc<T>>, b: Option<&Arc<T>>) -> bool {
+            match (a, b) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+        }
+        if let Some(index) = self.entries.iter().position(|entry| {
+            entry.crtc == crtc
+                && entry.property == property
+                && same(entry.base.as_ref(), base)
+                && same(entry.lut.as_ref(), lut)
+        }) {
+            let entry = self.entries.remove(index);
+            let resolved = entry.resolved.clone();
+            self.entries.push(entry);
+            return resolved;
+        }
+        let resolved = Arc::new(ResolvedColorPipeline::with_gamma_lut(
+            base.map(AsRef::as_ref),
+            crtc,
+            property,
+            lut,
+        ));
+        if self.entries.len() == Self::CAPACITY {
+            self.entries.remove(0);
+        }
+        self.entries.push(GammaPipelineEntry {
+            base: base.cloned(),
+            crtc,
+            property,
+            lut: lut.cloned(),
+            resolved: resolved.clone(),
+        });
+        resolved
+    }
 }
 
 impl ResolvedColorPipeline {
@@ -1040,6 +1144,84 @@ impl PartialEq for ResolvedColorPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gamma_pipeline_cache_reuses_combinations_and_separates_targets() {
+        let mut cache = GammaPipelineCache::default();
+        let crtc = NonZeroU32::new(1).unwrap();
+        let prop = from_u32::<property::Handle>(2).unwrap();
+        let base = Arc::new(ResolvedColorPipeline {
+            pipeline_id: 42,
+            props: vec![(crtc, prop, 123)],
+            blobs: Vec::new(),
+            post_blend: None,
+        });
+        let reset = cache.resolve(Some(&base), crtc, prop, None);
+        for _ in 0..1000 {
+            assert!(Arc::ptr_eq(&reset, &cache.resolve(Some(&base), crtc, prop, None)));
+        }
+        assert_eq!(reset.pipeline_id(), 42);
+        assert_eq!(reset.props(), &[(crtc, prop, 123), (crtc, prop, 0)]);
+        assert_eq!(reset.post_blend(), Some(false));
+        let other_crtc = NonZeroU32::new(3).unwrap();
+        let other_prop = from_u32::<property::Handle>(4).unwrap();
+        assert!(!Arc::ptr_eq(
+            &reset,
+            &cache.resolve(Some(&base), other_crtc, prop, None)
+        ));
+        assert!(!Arc::ptr_eq(
+            &reset,
+            &cache.resolve(Some(&base), crtc, other_prop, None)
+        ));
+        assert!(!Arc::ptr_eq(&reset, &cache.resolve(None, crtc, prop, None)));
+        let replacement = Arc::new(ResolvedColorPipeline {
+            pipeline_id: 43,
+            props: Vec::new(),
+            blobs: Vec::new(),
+            post_blend: None,
+        });
+        assert!(!Arc::ptr_eq(
+            &reset,
+            &cache.resolve(Some(&replacement), crtc, prop, None)
+        ));
+    }
+
+    #[test]
+    fn gamma_pipeline_cache_preserves_inflight_lut_and_bounds_retention() {
+        // No DRM device is needed: /dev/null rejects the harmless blob-destroy ioctl.
+        let fd: std::os::fd::OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let device = DrmDeviceFd::new(fd.into());
+        let crtc = NonZeroU32::new(1).unwrap();
+        let prop = from_u32::<property::Handle>(2).unwrap();
+        let mut cache = GammaPipelineCache::default();
+        let lut = Arc::new(OwnedBlob {
+            device: device.clone(),
+            id: 11,
+        });
+        let weak_lut = Arc::downgrade(&lut);
+        let inflight = cache.resolve(None, crtc, prop, Some(&lut));
+        assert_eq!(inflight.post_blend(), Some(true));
+        assert_eq!(inflight.props(), &[(crtc, prop, 11)]);
+        assert!(Arc::ptr_eq(
+            &inflight,
+            &cache.resolve(None, crtc, prop, Some(&lut))
+        ));
+        assert!(!Arc::ptr_eq(&inflight, &cache.resolve(None, crtc, prop, None)));
+        // Even the same numeric kernel blob ID cannot alias a distinct owned LUT.
+        let replacement = Arc::new(OwnedBlob { device, id: 11 });
+        assert!(!Arc::ptr_eq(
+            &inflight,
+            &cache.resolve(None, crtc, prop, Some(&replacement))
+        ));
+        drop(lut);
+        for id in 10..30 {
+            cache.resolve(None, NonZeroU32::new(id).unwrap(), prop, None);
+        }
+        assert_eq!(cache.entries.len(), GammaPipelineCache::CAPACITY);
+        assert!(weak_lut.upgrade().is_some());
+        drop(inflight);
+        assert!(weak_lut.upgrade().is_none());
+    }
 
     fn op(id: u32, kind: ColorOpKind, bypassable: bool) -> ColorOp {
         // resolve() looks up properties by name; hand every op the full set with arbitrary
@@ -1265,6 +1447,138 @@ mod tests {
         assert!(!resolve_any(&decode_and_gain, &[nvidia_full()]));
     }
 
+    /// scRGB is already linear. Keep its normalization and gamut conversion together at
+    /// the final matrix, leaving the input-format matrix and input LUT blocks bypassed.
+    /// These assertions cover planning only; they do not establish hardware color accuracy.
+    #[test]
+    fn nvidia_linear_input_prefers_combined_final_matrix() {
+        let gain = 80. * 200. / 203. / 554.;
+        let scrgb = ScanoutColorTransform {
+            multiplier: gain,
+            ctm: Some(BT709_TO_BT2020),
+            ..Default::default()
+        };
+        let normalized_matrix = BT709_TO_BT2020.map(|value| value * gain);
+        assert_eq!(
+            scrgb.plan(&nvidia_lite()).unwrap(),
+            [
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Ctm(normalized_matrix),
+            ]
+        );
+        assert_eq!(
+            scrgb.plan(&nvidia_fp_lite()).unwrap(),
+            [OpPlan::Bypass, OpPlan::Ctm(normalized_matrix)]
+        );
+
+        // A required earlier matrix must still be programmed to identity.
+        let mut pipeline = nvidia_fp_lite();
+        pipeline.ops[0].bypassable = false;
+        assert_eq!(
+            scrgb.plan(&pipeline).unwrap(),
+            [OpPlan::Ctm(CTM_3X4_IDENTITY), OpPlan::Ctm(normalized_matrix)]
+        );
+
+        // Normalization alone also belongs in the final matrix, not the input LUT's gain.
+        let scale = ScanoutColorTransform {
+            multiplier: gain,
+            ..Default::default()
+        };
+        assert_eq!(
+            scale.plan(&nvidia_lite()).unwrap(),
+            [
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Ctm(CTM_3X4_IDENTITY.map(|value| value * gain)),
+            ]
+        );
+    }
+
+    #[test]
+    fn late_linear_matrix_stays_before_encode_and_after_decode() {
+        // Extend the Lite fixture with an encode and another matrix. That last matrix
+        // cannot take the gamut conversion: the encode would run before the conversion.
+        let mut pipeline = nvidia_lite();
+        pipeline.ops.push(curve(200, &[Curve1DType::Pq125InvEotf], false));
+        pipeline.ops.push(op(210, ColorOpKind::Ctm3x4, true));
+        let linear = ScanoutColorTransform {
+            multiplier: 0.5,
+            ctm: Some(BT709_TO_BT2020),
+            encode: Some(Curve1DType::Pq125InvEotf),
+            ..Default::default()
+        };
+        assert_eq!(
+            linear.plan(&pipeline).unwrap(),
+            [
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Bypass,
+                OpPlan::Ctm(BT709_TO_BT2020.map(|value| value * 0.5)),
+                OpPlan::Curve(Curve1DType::Pq125InvEotf as u64),
+                OpPlan::Bypass,
+            ]
+        );
+
+        // Decoded input retains the existing named-curve, multiplier, matrix ordering;
+        // using the decode LUT is also possible, but has a higher cost.
+        let encoded = ScanoutColorTransform {
+            decode: Some(Curve1DType::Pq125Eotf),
+            ..linear
+        };
+        assert_eq!(
+            encoded.plan(&pipeline).unwrap(),
+            [
+                OpPlan::Bypass,
+                OpPlan::Curve(Curve1DType::Pq125Eotf as u64),
+                OpPlan::Bypass,
+                OpPlan::Multiplier(0.5),
+                OpPlan::Ctm(BT709_TO_BT2020),
+                OpPlan::Curve(Curve1DType::Pq125InvEotf as u64),
+                OpPlan::Bypass,
+            ]
+        );
+    }
+
+    #[test]
+    fn linear_hdr_normalization_stays_before_mandatory_lut() {
+        let pipeline = ColorPipeline {
+            id: 300,
+            name: "test".into(),
+            ops: vec![
+                op(300, ColorOpKind::Ctm3x4, true),
+                op(
+                    310,
+                    ColorOpKind::Lut1D {
+                        size: 1024,
+                        interpolation: Lut1DInterpolation::Linear,
+                    },
+                    false,
+                ),
+                op(320, ColorOpKind::Ctm3x4, true),
+            ],
+        };
+        let normalize = ScanoutColorTransform {
+            multiplier: 0.1,
+            ..Default::default()
+        };
+        // A linear HDR pixel of 5.0 must become 0.5 before the bounded identity LUT.
+        // Delaying the matrix would instead clamp it to 1.0 and then scale it to 0.1.
+        assert_eq!(
+            normalize.plan(&pipeline).unwrap(),
+            [
+                OpPlan::Ctm(CTM_3X4_IDENTITY.map(|value| value * 0.1)),
+                OpPlan::LutIdentity,
+                OpPlan::Bypass,
+            ]
+        );
+    }
+
     /// SDR content retargeted at a normalized linear intermediate (the plane half of a
     /// post-blend encode) resolves on "NVIDIA Lite" by decoding gamma 2.2 in the 1D LUT, as
     /// the pipeline has no SDR curve.
@@ -1345,7 +1659,10 @@ mod tests {
         assert_eq!(float(Fourcc::Abgr16161616f), ["NVIDIA FP Full", "NVIDIA FP Lite"]);
         assert_eq!(float(Fourcc::Xbgr16161616f), ["NVIDIA FP Full", "NVIDIA FP Lite"]);
         assert_eq!(float(Fourcc::Abgr2101010).len(), 4);
-        assert_eq!(nvidia_lite().effective_ops(Fourcc::Abgr2101010), Some(vec![true; 5]));
+        assert_eq!(
+            nvidia_lite().effective_ops(Fourcc::Abgr2101010),
+            Some(vec![true; 5])
+        );
 
         let linear_max = 1000. / 80.;
         let scrgb_linear = ScanoutColorTransform {
@@ -1356,7 +1673,12 @@ mod tests {
         };
         let (name, plan) = pipelines
             .iter()
-            .find_map(|p| Some((p.name.as_str(), scrgb_linear.plan_for_format(p, Fourcc::Xbgr16161616f)?)))
+            .find_map(|p| {
+                Some((
+                    p.name.as_str(),
+                    scrgb_linear.plan_for_format(p, Fourcc::Xbgr16161616f)?,
+                ))
+            })
             .unwrap();
         assert_eq!(name, "NVIDIA FP Lite");
         // The FMT matrix has no effect on FP16 surfaces, so the gain and gamut conversion land
