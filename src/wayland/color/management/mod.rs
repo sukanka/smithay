@@ -32,6 +32,7 @@
 //! macro. In your rendering/output logic, read the committed description of relevant
 //! surfaces with [`get_surface_description`].
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 
 use tracing::{debug, trace};
@@ -251,8 +252,10 @@ pub struct ImageDescription {
     /// Coordinates are 1e6-scaled CIE 1931 xy; for DRM HDR metadata they can be bridged with
     /// `CtaCoordinate::from_xy(x as f64 / 1e6, y as f64 / 1e6)`.
     pub mastering_primaries: Option<Chromaticities>,
-    /// Content luminances as (min in 0.0001 cd/m², max in cd/m², reference white in cd/m²),
-    /// if provided via `set_luminances`.
+    /// Primary color volume luminances as (min in 0.0001 cd/m², max in cd/m², reference white
+    /// in cd/m²), if provided via `set_luminances`. For PQ the maximum is derived from the
+    /// minimum and the 10,000 cd/m² transfer function range. See [`Self::max_cll`] for the
+    /// content light level.
     pub luminances: Option<(u32, u32, u32)>,
     /// Whether this is the pre-defined Windows-scRGB stimulus encoding (created via
     /// `create_windows_scrgb`) rather than a client-authored parametric description.
@@ -348,7 +351,7 @@ impl ImageDescription {
     }
 
     /// The primary color volume luminances as (min in 0.0001 cd/m², max in cd/m², reference
-    /// white in cd/m²): the explicit `set_luminances` values if the client provided them,
+    /// white in cd/m²): the resolved `set_luminances` values if the client provided them,
     /// otherwise the defaults implied by the transfer function per the protocol
     /// (PQ: 0.005/10,000/203; HLG: 0.005/1,000/203; BT.1886: 0.01/100/100; anything else the
     /// sRGB defaults 0.2/80/80).
@@ -364,8 +367,8 @@ impl ImageDescription {
         }
     }
 
-    /// The peak luminance of the content in cd/m², for luminance mapping decisions such as
-    /// tone mapping to a less capable output.
+    /// An upper bound on content luminance in cd/m² for decisions such as tone mapping.
+    /// For PQ without content or mastering metadata this is the full signal range.
     ///
     /// This is the tightest bound the description provides: the maximum content light level
     /// if the client sent one, otherwise the mastering display's maximum luminance, otherwise
@@ -460,6 +463,28 @@ pub struct ImageDescriptionBuilder {
     mastering_luminance: Option<(u32, u32)>,
     mastering_primaries: Option<Chromaticities>,
     luminances: Option<(u32, u32, u32)>,
+}
+
+impl ImageDescriptionBuilder {
+    // Either set_luminances or set_tf_named can arrive first. Only validate the maximum
+    // once the transfer function tells us whether the client-supplied value is meaningful.
+    fn resolve_luminances(&mut self) -> Result<(), &'static str> {
+        let Some((min_lum, max_lum, reference_lum)) = &mut self.luminances else {
+            return Ok(());
+        };
+        // Only min_lum is in 0.0001 cd/m². Taking its whole part preserves comparisons
+        // against integer luminances and keeps the PQ addition in range even for u32::MAX.
+        let min_whole = *min_lum / 10_000;
+        if *reference_lum <= min_whole {
+            return Err("reference_lum must be greater than min_lum");
+        }
+        match self.transfer {
+            Some(TransferFunction::St2084Pq) => *max_lum = min_whole + 10_000,
+            Some(_) if *max_lum <= min_whole => return Err("max_lum must be greater than min_lum"),
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// Global data of `wp_color_manager_v1`, carrying the client visibility filter.
@@ -665,28 +690,47 @@ impl ColorManagementState {
     /// routes through
     /// [`ColorManagementHandler::preferred_description_for_surface`] — that must already
     /// return the new description when this is called.
+    ///
+    /// This locks the surface state. To notify a whole tree, call
+    /// [`Self::preferred_changed_for_tree`] outside the traversal.
     pub fn preferred_changed(&mut self, surface: &WlSurface, desc: ImageDescription) {
         let identity = self.identity_for(desc);
-        compositor::with_states(surface, |states| {
-            let Some(data) = states.data_map.get::<ColorManagementSurfaceData>() else {
-                return;
-            };
-            let mut last_preferred = data.last_preferred.lock().unwrap();
-            if *last_preferred == Some(identity) {
-                return;
-            }
-            *last_preferred = Some(identity);
+        compositor::with_states(surface, |states| Self::send_preferred_changed(states, identity));
+    }
 
-            let mut feedbacks = data.feedbacks.lock().unwrap();
-            feedbacks.retain(|feedback| feedback.is_alive());
-            for feedback in feedbacks.iter() {
-                if feedback.version() >= 2 {
-                    feedback.preferred_changed2(0, identity);
-                } else {
-                    feedback.preferred_changed(identity);
-                }
+    /// Like [`preferred_changed`](Self::preferred_changed) for a surface and all of its
+    /// subsurfaces when they share the same preferred description. Call this outside any
+    /// `with_states` or surface tree traversal callback for this tree.
+    pub fn preferred_changed_for_tree(&mut self, root: &WlSurface, desc: ImageDescription) {
+        let identity = self.identity_for(desc);
+        compositor::with_surface_tree_downward(
+            root,
+            (),
+            |_, _, _| compositor::TraversalAction::DoChildren(()),
+            |_, states, _| Self::send_preferred_changed(states, identity),
+            |_, _, _| true,
+        );
+    }
+
+    fn send_preferred_changed(states: &compositor::SurfaceData, identity: u32) {
+        let Some(data) = states.data_map.get::<ColorManagementSurfaceData>() else {
+            return;
+        };
+        let mut last_preferred = data.last_preferred.lock().unwrap();
+        if *last_preferred == Some(identity) {
+            return;
+        }
+        *last_preferred = Some(identity);
+
+        let mut feedbacks = data.feedbacks.lock().unwrap();
+        feedbacks.retain(|feedback| feedback.is_alive());
+        for feedback in feedbacks.iter() {
+            if feedback.version() >= 2 {
+                feedback.preferred_changed2(0, identity);
+            } else {
+                feedback.preferred_changed(identity);
             }
-        });
+        }
     }
 
     /// Notifies all `wp_color_management_output_v1` objects of the given output that its
@@ -694,16 +738,25 @@ impl ColorManagementState {
     ///
     /// Clients react by calling `get_image_description`, which routes through
     /// [`ColorManagementHandler::description_for_output`] — that must already return the new
-    /// description when this is called.
+    /// description when this is called. A single `wl_output.done` follows all notifications
+    /// for each live `wl_output` binding that supports it. Disabling or removing the
+    /// `wl_output` global automatically makes its color management objects inert.
     pub fn output_description_changed(&mut self, output: &Output) {
-        self.output_objects.retain(|obj| obj.is_alive());
+        // WlOutput hashes and compares by stable object ID, even after release.
+        #[allow(clippy::mutable_key_type)]
+        let mut done = HashSet::new();
         for obj in &self.output_objects {
-            let same_output = obj
-                .data::<WlOutput>()
-                .and_then(Output::from_resource)
-                .is_some_and(|o| o == *output);
-            if same_output {
+            let wl_output = obj.data::<WlOutput>().unwrap();
+            if Output::from_active_global(wl_output).as_ref() == Some(output) {
                 obj.image_description_changed();
+                if wl_output.version() >= 2 {
+                    done.insert(wl_output);
+                }
+            }
+        }
+        for wl_output in done {
+            if wl_output.is_alive() {
+                wl_output.done();
             }
         }
     }
@@ -864,6 +917,7 @@ where
                 // know about.
                 make_failed_description(
                     image_description,
+                    wp_image_description_v1::Cause::Unsupported,
                     "image description references are not supported",
                     data_init,
                 );
@@ -892,14 +946,33 @@ where
         use wp_color_management_output_v1::Request;
         match request {
             Request::GetImageDescription { image_description } => {
-                let desc = Output::from_resource(self)
-                    .map(|output| state.description_for_output(&output))
-                    .unwrap_or(ImageDescription::SRGB);
+                let Some(output) = Output::from_active_global(self) else {
+                    make_failed_description(
+                        image_description,
+                        wp_image_description_v1::Cause::NoOutput,
+                        "the output global was removed",
+                        data_init,
+                    );
+                    return;
+                };
+                let desc = state.description_for_output(&output);
                 make_ready_description(state, image_description, desc, data_init);
             }
             Request::Destroy => {}
             _ => {}
         }
+    }
+
+    fn destroyed(
+        &self,
+        state: &mut D,
+        _client: wayland_server::backend::ClientId,
+        resource: &WpColorManagementOutputV1,
+    ) {
+        state
+            .color_management_state()
+            .output_objects
+            .retain(|obj| obj != resource);
     }
 }
 
@@ -1112,7 +1185,12 @@ where
                     // entries were filtered out at bind time.
                     .filter(|tf| tf_visible(*tf, resource.version()))
                 {
-                    Some(tf) => params.transfer = Some(tf),
+                    Some(tf) => {
+                        params.transfer = Some(tf);
+                        if let Err(msg) = params.resolve_luminances() {
+                            resource.post_error(Error::InvalidLuminance, msg);
+                        }
+                    }
                     None => resource.post_error(Error::InvalidTf, "unsupported transfer function"),
                 }
             }
@@ -1174,17 +1252,10 @@ where
                     resource.post_error(Error::AlreadySet, "luminances already set");
                     return;
                 }
-                // min_lum is in 0.0001 cd/m² units, max_lum and reference_lum in cd/m².
-                if u64::from(max_lum) * 10000 <= u64::from(min_lum)
-                    || u64::from(reference_lum) * 10000 <= u64::from(min_lum)
-                {
-                    resource.post_error(
-                        Error::InvalidLuminance,
-                        "max_lum and reference_lum must be greater than min_lum",
-                    );
-                    return;
-                }
                 params.luminances = Some((min_lum, max_lum, reference_lum));
+                if let Err(msg) = params.resolve_luminances() {
+                    resource.post_error(Error::InvalidLuminance, msg);
+                }
             }
             Request::SetMasteringDisplayPrimaries {
                 r_x,
@@ -1308,6 +1379,7 @@ where
                     if exceeds_gamut || exceeds_luminance {
                         make_failed_description(
                             image_description,
+                            wp_image_description_v1::Cause::Unsupported,
                             "target color volume exceeds the primary color volume \
                              (extended_target_volume is not supported)",
                             data_init,
@@ -1405,18 +1477,21 @@ fn make_ready_description<D>(
     }
 }
 
-/// Initializes a `wp_image_description_v1` that immediately fails gracefully with the
-/// `unsupported` cause; the object never becomes ready and can only be destroyed.
+/// Initializes a failed `wp_image_description_v1` that can only be destroyed.
 fn make_failed_description<D>(
     image_description: New<WpImageDescriptionV1>,
+    cause: wp_image_description_v1::Cause,
     msg: &str,
     data_init: &mut DataInit<'_, D>,
 ) where
     D: Dispatch<WpImageDescriptionV1, ImageDescriptionData> + 'static,
 {
     let image = data_init.init(image_description, ImageDescriptionData { desc: None });
-    image.failed(wp_image_description_v1::Cause::Unsupported, msg.into());
+    image.failed(cause, msg.into());
 }
+
+#[cfg(test)]
+mod protocol_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1592,6 +1667,34 @@ mod tests {
         assert_eq!(bt1886.luminances_or_default(), (100, 100, 100));
         // sRGB defaults for everything else (min is in 0.0001 cd/m² units).
         assert_eq!(ImageDescription::SRGB.luminances_or_default(), (2_000, 80, 80));
+    }
+
+    #[test]
+    fn luminance_limits() {
+        let mut params = ImageDescriptionBuilder {
+            transfer: Some(TransferFunction::St2084Pq),
+            luminances: Some((u32::MAX, 0, 429_497)),
+            ..Default::default()
+        };
+        params.resolve_luminances().unwrap();
+        assert_eq!(params.luminances, Some((u32::MAX, 439_496, 429_497)));
+
+        // Even PQ requires reference white to exceed the minimum, regardless of order.
+        for transfer in [None, Some(TransferFunction::St2084Pq)] {
+            params.transfer = transfer;
+            params.luminances = Some((10_000, u32::MAX, 1));
+            assert!(params.resolve_luminances().is_err());
+        }
+
+        // A non-PQ maximum must exceed the minimum once the transfer is known.
+        params.transfer = None;
+        params.luminances = Some((10_001, 1, 203));
+        params.resolve_luminances().unwrap();
+        params.transfer = Some(TransferFunction::Hlg);
+        assert!(params.resolve_luminances().is_err());
+        params.luminances = Some((19_999, 2, u32::MAX));
+        params.resolve_luminances().unwrap();
+        assert_eq!(params.luminances, Some((19_999, 2, u32::MAX)));
     }
 
     #[test]

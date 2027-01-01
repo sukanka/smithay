@@ -476,6 +476,8 @@ impl SurfaceBarrier {
             }
             group.surfaces.drain().map(|(surface, _)| surface).collect()
         });
+        // A ClientId keeps the same identity when the client disconnects.
+        #[allow(clippy::mutable_key_type)]
         let mut seen_clients = HashSet::new();
         for surface in surfaces {
             let Ok(surface) = surface.upgrade() else {

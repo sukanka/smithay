@@ -73,7 +73,7 @@ pub(crate) mod xdg;
 
 use std::fmt;
 use std::mem;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, OnceLock, atomic::Ordering};
 
 use crate::{
     output::{Inner, Mode, Output, Scale, Subpixel, WeakOutput},
@@ -110,6 +110,8 @@ pub struct OutputManagerState {
 pub struct WlOutputData {
     output: Output,
     filter: Box<dyn for<'c> Fn(&'c Client) -> bool + Send + Sync>,
+    // The ID is only available once DisplayHandle::create_global returns.
+    global: Arc<OnceLock<GlobalId>>,
 }
 
 impl fmt::Debug for WlOutputData {
@@ -158,6 +160,7 @@ impl OutputManagerState {
 #[derive(Debug)]
 pub struct OutputUserData {
     pub(crate) output: WeakOutput,
+    global: GlobalId,
     last_client_scale: AtomicF64,
     client_scale: Arc<AtomicF64>,
 }
@@ -166,6 +169,7 @@ impl Clone for OutputUserData {
     fn clone(&self) -> Self {
         OutputUserData {
             output: self.output.clone(),
+            global: self.global.clone(),
             last_client_scale: AtomicF64::new(self.last_client_scale.load(Ordering::Acquire)),
             client_scale: self.client_scale.clone(),
         }
@@ -231,16 +235,31 @@ impl Output {
     {
         info!(output = self.name(), "Creating new wl_output");
         self.inner.0.lock().unwrap().handle = Some(display.backend_handle().downgrade());
+        let global = Arc::new(OnceLock::new());
         let data = WlOutputData {
             output: self.clone(),
             filter: Box::new(filter),
+            global: global.clone(),
         };
-        display.create_global::<D, WlOutput, _>(4, data)
+        let id = display.create_global::<D, WlOutput, _>(4, data);
+        global.set(id.clone()).unwrap();
+        id
     }
 
     /// Attempt to retrieve a [`Output`] from an existing resource
     pub fn from_resource(output: &WlOutput) -> Option<Output> {
         output.data::<OutputUserData>().and_then(|ud| ud.output.upgrade())
+    }
+
+    /// Resolve the global behind a binding, even after the client released the `wl_output`.
+    /// An `Output` can outlive its global or be advertised again under a different one.
+    pub(crate) fn from_active_global(output: &WlOutput) -> Option<Output> {
+        let data = output.data::<OutputUserData>()?;
+        let info = output.handle().upgrade()?.global_info(data.global.clone()).ok()?;
+        if info.disabled {
+            return None;
+        }
+        data.output.upgrade()
     }
 
     pub(crate) fn wl_change_current_state(
