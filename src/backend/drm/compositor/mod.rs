@@ -164,7 +164,7 @@ use crate::{
         renderer::{
             Bind, Color32F, DebugFlags, PresentationMode, Renderer, RendererSuper, Texture,
             buffer_y_inverted,
-            damage::{Error as OutputDamageTrackerError, OutputDamageTracker},
+            damage::{Error as OutputDamageTrackerError, OutputDamageTracker, RenderOutputResult},
             element::{
                 Element, Id, Kind, RenderElement, RenderElementPresentationState, RenderElementState,
                 RenderElementStates, RenderingReason, UnderlyingStorage, WeakId,
@@ -181,14 +181,20 @@ use crate::{
 use super::{
     DrmSurface, Framebuffer, PlaneClaim, PlaneInfo, Planes,
     color::{Colorspace, ConnectorColorState},
-    colorop::{ColorPipeline, OwnedBlob, PostBlendEncode, ResolvedColorPipeline, ScanoutColorTransform},
+    colorop::{
+        ColorPipeline, GammaPipelineCache, OwnedBlob, PostBlendEncode, ResolvedColorPipeline,
+        ScanoutColorTransform,
+    },
     error::AccessError,
     exporter::{ExportBuffer, ExportFramebuffer, gbm::GbmFramebufferExporter, gbm::NodeFilter},
     surface::VrrSupport,
+    surface::{DamageClipsCache, damage_clip_rects},
 };
 
 mod elements;
 mod frame_result;
+#[cfg(test)]
+mod tests;
 
 use elements::*;
 pub use frame_result::*;
@@ -397,17 +403,74 @@ struct PlanesSnapshot {
     overlay_bitmask: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PrimaryPlaneFailure {
+    /// A failed atomic test or commit. Report it for the requested presentation mode.
+    Scanout,
+    /// Policy, format, or color rejection, including failures without a specific reason.
+    Other(Option<RenderingReason>),
+}
+
+impl From<Option<RenderingReason>> for PrimaryPlaneFailure {
+    fn from(reason: Option<RenderingReason>) -> Self {
+        match reason {
+            Some(RenderingReason::ScanoutFailed | RenderingReason::AsyncScanoutFailed) => Self::Scanout,
+            reason => Self::Other(reason),
+        }
+    }
+}
+
+impl PrimaryPlaneFailure {
+    fn applies_to(self, mode: PresentationMode) -> bool {
+        // Format support can differ between synchronous and asynchronous scan-out.
+        // Recheck after a mode change instead of advertising a stale feedback tranche.
+        match self {
+            Self::Other(Some(RenderingReason::FormatUnsupported)) => mode == PresentationMode::VSync,
+            Self::Other(Some(RenderingReason::AsyncFormatUnsupported)) => mode == PresentationMode::Async,
+            _ => true,
+        }
+    }
+
+    fn rendering_reason(self, mode: PresentationMode) -> Option<RenderingReason> {
+        match self {
+            Self::Scanout => Some(match mode {
+                PresentationMode::VSync => RenderingReason::ScanoutFailed,
+                PresentationMode::Async => RenderingReason::AsyncScanoutFailed,
+            }),
+            Self::Other(reason) => reason,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct FailedPlanes {
+    primary: Option<PrimaryPlaneFailure>,
+    // Overlay assignment only caches failures of the actual scanout test.
+    overlay_bitmask: u32,
+}
+
 #[derive(Debug)]
 struct ElementInstanceState {
     properties: PlaneProperties,
     active_planes: PlanesSnapshot,
-    failed_planes: PlanesSnapshot,
+    failed_planes: FailedPlanes,
 }
 
 #[derive(Debug)]
 struct ElementState<B: Framebuffer> {
     instances: SmallVec<[ElementInstanceState; 1]>,
     fb_cache: ElementFramebufferCache<B>,
+}
+
+impl<B: Framebuffer> ElementState<B> {
+    fn forget_failed_planes(current: &mut IndexMap<Id, Self>, previous: &mut IndexMap<Id, Self>) {
+        // An interrupted render can leave the last frame in either map.
+        for state in current.values_mut().chain(previous.values_mut()) {
+            for instance in &mut state.instances {
+                instance.failed_planes = Default::default();
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -468,6 +531,51 @@ where
     }
 }
 
+/// Successful imports survive brief composition/occlusion even when their element is not
+/// considered for a plane. Keep this separate from frame-specific failed-plane decisions.
+/// Keys are weak Wayland identities; the bounded cache belongs to just one DRM compositor.
+#[derive(Debug)]
+struct RetainedFramebufferCache<B: Framebuffer> {
+    entries: Vec<(ElementFramebufferCacheKey, CachedDrmFramebuffer<B>)>,
+}
+
+const MAX_RETAINED_FRAMEBUFFERS: usize = 8;
+
+impl<B: Framebuffer> Default for RetainedFramebufferCache<B> {
+    fn default() -> Self {
+        Self { entries: Vec::new() }
+    }
+}
+
+impl<B: Framebuffer> RetainedFramebufferCache<B> {
+    fn get(&mut self, key: &ElementFramebufferCacheKey) -> Option<CachedDrmFramebuffer<B>> {
+        if !key.is_alive() {
+            return None;
+        }
+        let index = self.entries.iter().position(|(cached, _)| cached == key)?;
+        let entry = self.entries.remove(index);
+        let framebuffer = entry.1.clone();
+        self.entries.push(entry);
+        Some(framebuffer)
+    }
+
+    fn insert(&mut self, key: ElementFramebufferCacheKey, framebuffer: CachedDrmFramebuffer<B>) {
+        if !key.is_alive() {
+            return;
+        }
+        if let Some(index) = self.entries.iter().position(|(cached, _)| *cached == key) {
+            self.entries.remove(index);
+        } else if self.entries.len() == MAX_RETAINED_FRAMEBUFFERS {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, framebuffer));
+    }
+
+    fn cleanup(&mut self) {
+        self.entries.retain(|(key, _)| key.is_alive());
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq)]
 struct PlaneProperties {
     pub src: Rectangle<f64, BufferCoords>,
@@ -493,7 +601,7 @@ struct ElementPlaneConfig<'a, B: Buffer, F: Framebuffer> {
     geometry: Rectangle<i32, Physical>,
     properties: PlaneProperties,
     buffer: DrmScanoutBuffer<B, F>,
-    failed_planes: &'a mut PlanesSnapshot,
+    failed_planes: &'a mut FailedPlanes,
 }
 
 #[derive(Debug)]
@@ -594,9 +702,26 @@ impl<B: Buffer, F: Framebuffer> Clone for PlaneState<B, F> {
 struct FrameState<B: Buffer, F: Framebuffer> {
     planes: SmallVec<[(plane::Handle, PlaneState<B, F>); 10]>,
     async_flip_failed: bool,
+    /// Presentation state actually accepted by DRM, not the prepared frame's requested mode.
+    presentation_state: Option<FramePresentationState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FramePresentationState {
+    mode: PresentationMode,
+    vrr: bool,
 }
 
 impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
+    fn can_skip_plane_test(
+        &self,
+        is_compatible: bool,
+        allow_partial_update: bool,
+        presentation_state: FramePresentationState,
+    ) -> bool {
+        is_compatible && allow_partial_update && self.presentation_state == Some(presentation_state)
+    }
+
     #[inline]
     fn is_assigned(&self, handle: plane::Handle) -> bool {
         self.planes
@@ -639,6 +764,30 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
             .find_map(|(p, state)| if *p == handle { Some(state) } else { None })
     }
 
+    fn rendered_primary(&self, primary: plane::Handle) -> Option<&Slot<B>> {
+        let state = self.plane_state(primary)?;
+        if state.skip {
+            return None;
+        }
+        match &state.buffer()?.buffer {
+            ScanoutBuffer::Swapchain(slot) => Some(slot),
+            _ => None,
+        }
+    }
+
+    fn finish_swapchain_flip<A: Allocator<Buffer = B>>(
+        &self,
+        primary: plane::Handle,
+        swapchain: &mut Swapchain<A>,
+        result: &Result<PresentationMode, DrmError>,
+    ) {
+        // The damage tracker and buffer ages advanced when this frame was drawn and
+        // queued. An age-one retry with no new damage would reuse the old framebuffer.
+        if result.is_err() && self.rendered_primary(primary).is_some() {
+            swapchain.reset_buffer_ages();
+        }
+    }
+
     #[inline]
     fn plane_properties(&self, handle: plane::Handle) -> Option<&PlaneProperties> {
         self.plane_state(handle)
@@ -673,6 +822,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         FrameState {
             planes: tmp,
             async_flip_failed: false,
+            presentation_state: None,
         }
     }
 }
@@ -685,6 +835,28 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
                 .map(|other| state.is_compatible(other))
                 .unwrap_or(false)
         })
+    }
+
+    fn mark_configured_planes_for_test(&mut self) {
+        for (_, state) in &mut self.planes {
+            if state.config.is_some() {
+                state.needs_test = true;
+            }
+        }
+    }
+
+    fn mark_element_planes_for_fallback(&mut self) {
+        for (_, state) in &mut self.planes {
+            if state.element_state.is_some() {
+                state.needs_test = true;
+            }
+        }
+    }
+
+    fn needs_complete_test(&self, previous_frame: &Self, allow_partial_update: bool) -> bool {
+        !allow_partial_update
+            || (self.planes.iter().any(|(_, state)| state.needs_test)
+                && !self.is_fully_compatible(previous_frame))
     }
 
     #[profiling::function]
@@ -742,10 +914,7 @@ impl<B: Buffer, F: Framebuffer> FrameState<B, F> {
         allow_partial_update: bool,
         presentation_mode: PresentationMode,
     ) -> Result<(), DrmError> {
-        let needs_test = self.planes.iter().any(|(_, state)| state.needs_test);
-        let is_fully_compatible = self.is_fully_compatible(previous_frame);
-
-        if allow_partial_update && (!needs_test || is_fully_compatible) {
+        if !self.needs_complete_test(previous_frame, allow_partial_update) {
             trace!("skipping fully compatible state test");
             self.planes
                 .iter_mut()
@@ -1140,6 +1309,18 @@ struct PlaneAssignment {
     type_: PlaneType,
 }
 
+fn restore_primary_for_composition<'a, E: Element>(
+    primary: &mut Option<&'a E>,
+    z_index: usize,
+    removed: &mut Vec<(usize, &'a E)>,
+    states: &mut RenderElementStates,
+) {
+    if let Some(element) = primary.take() {
+        removed.push((z_index, element));
+        states.states.remove(element.id());
+    }
+}
+
 impl From<&PlaneInfo> for PlaneAssignment {
     #[inline]
     fn from(value: &PlaneInfo) -> Self {
@@ -1199,6 +1380,16 @@ enum PreparedFrameKind {
     Partial,
 }
 
+impl PreparedFrameKind {
+    fn for_render(full_update: bool) -> Self {
+        if full_update { Self::Full } else { Self::Partial }
+    }
+
+    fn can_skip_cursor_only_updates(self, flags: FrameFlags) -> bool {
+        self == Self::Partial && flags.contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES)
+    }
+}
+
 struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> {
     frame: CompositorFrameState<A, F>,
     kind: PreparedFrameKind,
@@ -1206,6 +1397,54 @@ struct PreparedFrame<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer
 }
 
 impl<A: Allocator, F: ExportFramebuffer<<A as Allocator>::Buffer>> PreparedFrame<A, F> {
+    fn discard_after_disable<U>(
+        current: &mut CompositorFrameState<A, F>,
+        pending: &mut Option<PendingFrame<A, F, U>>,
+        queued: &mut Option<QueuedFrame<A, F, U>>,
+        next: &mut Option<Self>,
+    ) {
+        current
+            .planes
+            .iter_mut()
+            .for_each(|(_, state)| *state = Default::default());
+        current.presentation_state = None;
+        *pending = None;
+        *queued = None;
+        *next = None;
+    }
+
+    fn stage_vrr_update<U>(
+        previous: bool,
+        staged: Result<bool, DrmError>,
+        reset_pending: &mut bool,
+        queued: &mut Option<QueuedFrame<A, F, U>>,
+        next: &mut Option<Self>,
+    ) -> Result<bool, DrmError> {
+        if previous == staged? {
+            return Ok(false);
+        }
+
+        // A non-modesetting TEST_ONLY can update both software states, leaving
+        // commit_pending() false. Only a real flip writes VRR_ENABLED to the CRTC.
+        *reset_pending = true;
+        // Already prepared frames use the new CRTC state at submission time too.
+        // Keep the frame waiting for vblank intact, as it has already been submitted.
+        if let Some(queued) = queued {
+            queued.prepared_frame.kind = PreparedFrameKind::Full;
+        }
+        if let Some(next) = next {
+            next.kind = PreparedFrameKind::Full;
+        }
+        Ok(true)
+    }
+
+    fn submitted(&mut self, reset_pending: &mut bool, mode: PresentationMode, vrr: bool) {
+        if self.kind == PreparedFrameKind::Full {
+            *reset_pending = false;
+        }
+        self.frame.presentation_state = Some(FramePresentationState { mode, vrr });
+    }
+
     #[inline]
     fn is_empty(&self) -> bool {
         // It can happen that we have no changes, but there is a pending commit or
@@ -1281,11 +1520,15 @@ where
     primary_is_opaque: bool,
     primary_plane_element_id: Id,
     primary_plane_damage_bag: DamageBag<i32, BufferCoords>,
+    /// None means the plane has no FB_DAMAGE_CLIPS property. Property-query failures retain
+    /// damage submission until reset, rather than disabling potentially supported damage.
+    plane_damage_cache: RefCell<HashMap<plane::Handle, Option<DamageClipsCache<PlaneDamageClips>>>>,
     supports_fencing: bool,
     reset_pending: bool,
     signaled_fence: Option<Arc<OwnedFd>>,
 
     framebuffer_exporter: F,
+    retained_framebuffers: RetainedFramebufferCache<F::Framebuffer>,
 
     current_frame: CompositorFrameState<A, F>,
     pending_frame: Option<PendingFrame<A, F, U>>,
@@ -1329,6 +1572,7 @@ where
     post_blend_draining: bool,
     /// A bypassed primary plane pipeline that resets the CRTC gamma LUT.
     post_blend_reset: Option<Arc<ResolvedColorPipeline>>,
+    gamma_pipeline_cache: RefCell<GammaPipelineCache>,
 
     debug_flags: DebugFlags,
     span: tracing::Span,
@@ -1352,7 +1596,9 @@ where
     /// manually updating modes using [`DrmCompositor::set_output_mode_source`].
     ///
     /// - `output_mode_source` is used to determine the current mode, scale and transform
-    /// - `surface` for the compositor to use
+    /// - `surface` for the compositor to use. A shared surface can be kept alive across
+    ///   construction failures and format probes; dropping the last owner disables its CRTC.
+    ///   Only one compositor should submit frames to a shared surface at a time.
     /// - `planes` defines which planes the compositor is allowed to use for direct scan-out.
     ///           `None` will result in the compositor to use all planes as specified by [`DrmSurface::planes`]
     /// - `allocator` used for the primary plane swapchain
@@ -1367,7 +1613,7 @@ where
     #[instrument(skip_all)]
     pub fn new(
         output_mode_source: impl Into<OutputModeSource> + Debug,
-        surface: DrmSurface,
+        surface: impl Into<Arc<DrmSurface>>,
         planes: Option<Planes>,
         mut allocator: A,
         framebuffer_exporter: F,
@@ -1376,6 +1622,7 @@ where
         cursor_size: Size<u32, BufferCoords>,
         gbm: Option<GbmDevice<G>>,
     ) -> FrameResult<Self, A, F> {
+        let surface = surface.into();
         let signaled_fence = match surface.create_syncobj(true) {
             Ok(signaled_syncobj) => match surface.syncobj_to_fd(signaled_syncobj, true) {
                 Ok(signaled_fence) => {
@@ -1405,7 +1652,6 @@ where
         let renderer_formats = renderer_formats.into_iter().collect::<Vec<_>>();
 
         let mut error = None;
-        let surface = Arc::new(surface);
         let mut planes = match planes {
             Some(planes) => planes,
             None => surface.planes().clone(),
@@ -1497,6 +1743,7 @@ where
                     let drm_renderer = DrmCompositor {
                         primary_plane_element_id: Id::new(),
                         primary_plane_damage_bag: DamageBag::new(4),
+                        plane_damage_cache: RefCell::new(HashMap::new()),
                         primary_is_opaque: is_opaque,
                         reset_pending: true,
                         signaled_fence,
@@ -1506,6 +1753,7 @@ where
                         next_frame: None,
                         swapchain,
                         framebuffer_exporter,
+                        retained_framebuffers: RetainedFramebufferCache::default(),
                         cursor_size,
                         cursor_state,
                         surface,
@@ -1529,6 +1777,7 @@ where
                         post_blend: None,
                         post_blend_draining: false,
                         post_blend_reset: None,
+                        gamma_pipeline_cache: RefCell::default(),
                         supports_fencing,
                         debug_flags: DebugFlags::empty(),
                         span,
@@ -1693,6 +1942,7 @@ where
         let drm_renderer = DrmCompositor {
             primary_plane_element_id: Id::new(),
             primary_plane_damage_bag: DamageBag::new(4),
+            plane_damage_cache: RefCell::new(HashMap::new()),
             primary_is_opaque: is_opaque,
             reset_pending: true,
             signaled_fence,
@@ -1702,6 +1952,7 @@ where
             next_frame: None,
             swapchain,
             framebuffer_exporter,
+            retained_framebuffers: RetainedFramebufferCache::default(),
             cursor_size,
             cursor_state,
             surface,
@@ -1725,6 +1976,7 @@ where
             post_blend: None,
             post_blend_draining: false,
             post_blend_reset: None,
+            gamma_pipeline_cache: RefCell::default(),
             supports_fencing,
             debug_flags: DebugFlags::empty(),
             span,
@@ -1962,61 +2214,11 @@ where
         Ok((swapchain, use_opaque))
     }
 
-    /// Render the next frame
-    ///
-    /// - `elements` for this frame in front-to-back order
-    /// - `frame_flags` specifies techniques allowed to realize the frame
-    #[instrument(level = "trace", parent = &self.span, skip_all)]
-    #[profiling::function]
-    pub fn render_frame<'a, R, E>(
+    /// Acquires a writable composition target only once a frame needs it.
+    fn acquire_primary_plane_state(
         &mut self,
-        renderer: &mut R,
-        elements: &'a [E],
-        clear_color: impl Into<Color32F>,
-        frame_flags: FrameFlags,
-        presentation_mode: PresentationMode,
-    ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
-    where
-        E: RenderElement<R>,
-        R: Renderer + Bind<Dmabuf>,
-        R::TextureId: Texture + 'static,
-    {
-        let mut clear_color = clear_color.into();
-
-        if !self.surface.is_active() {
-            return Err(RenderFrameErrorType::<A, F, R>::PrepareFrame(
-                FrameError::DrmError(DrmError::DeviceInactive),
-            ));
-        }
-
-        // Just reset any next state, this will put
-        // any already acquired slot back to the swapchain
-        std::mem::drop(self.next_frame.take());
-
-        // If a commit is pending we may still be able to just use a previous
-        // state, but we want to queue a frame so we just fake the damage to
-        // make sure queue_frame won't be skipped because of no damage
-        let allow_partial_update = !self.reset_pending && !self.surface.commit_pending();
-
-        let (current_size, output_scale, output_transform) = (&self.output_mode_source)
-            .try_into()
-            .map_err(OutputDamageTrackerError::OutputNoMode)?;
-
-        // Output transform is specified in surface-rotation, so inversion gives us the
-        // render transform for the output itself.
-        let output_transform = output_transform.invert();
-
-        // Geometry of the output derived from the output mode including the transform
-        // This is used to calculate the intersection between elements and the output.
-        // The renderer (and also the logic for direct scan-out) will take care of the
-        // actual transform during rendering
-        let output_geometry: Rectangle<_, Physical> =
-            Rectangle::from_size(output_transform.transform_size(current_size));
-
-        // We always acquire a buffer from the swapchain even
-        // if we could end up doing direct scan-out on the primary plane.
-        // The reason is that we can't know upfront and we need a framebuffer
-        // on the primary plane to test overlay/cursor planes
+        current_size: Size<i32, Physical>,
+    ) -> FrameResult<PlaneState<A::Buffer, F::Framebuffer>, A, F> {
         let primary_plane_buffer = self
             .swapchain
             .acquire()
@@ -2052,6 +2254,140 @@ where
             .get::<CachedDrmFramebuffer<<F as ExportFramebuffer<A::Buffer>>::Framebuffer>>()
             .unwrap()
             .clone();
+
+        // We want to make sure we can actually scan-out the primary plane, so
+        // explicitly set skip to false
+        let plane_claim = self.surface.claim_plane(self.surface.plane()).ok_or_else(|| {
+            error!("failed to claim primary plane");
+            FrameError::PrimaryPlaneClaimFailed
+        })?;
+        let state: PlaneState<
+            <A as Allocator>::Buffer,
+            <F as ExportFramebuffer<<A as Allocator>::Buffer>>::Framebuffer,
+        > = PlaneState {
+            skip: false,
+            needs_test: false,
+            element_state: None,
+            config: Some(PlaneConfig {
+                properties: PlaneProperties {
+                    src: Rectangle::from_size(dmabuf.size()).to_f64(),
+                    dst: Rectangle::from_size(current_size),
+                    // NOTE: We do not apply the transform to the primary plane as this is handled by the dtr/renderer
+                    transform: Transform::Normal,
+                    alpha: 1.0,
+                    format: primary_plane_buffer.format(),
+                },
+                buffer: DrmScanoutBuffer {
+                    buffer: ScanoutBuffer::Swapchain(Arc::new(primary_plane_buffer)),
+                    fb,
+                },
+                damage_clips: None,
+                plane_claim,
+                sync: None,
+                color_pipeline: self.with_post_blend_reset(None),
+            }),
+        };
+
+        Ok(state)
+    }
+
+    /// Render the next frame
+    ///
+    /// - `elements` for this frame in front-to-back order
+    /// - `frame_flags` specifies techniques allowed to realize the frame
+    #[instrument(level = "trace", parent = &self.span, skip_all)]
+    #[profiling::function]
+    pub fn render_frame<'a, R, E>(
+        &mut self,
+        renderer: &mut R,
+        elements: &'a [E],
+        clear_color: impl Into<Color32F>,
+        frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
+    ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
+    where
+        E: RenderElement<R>,
+        R: Renderer + Bind<Dmabuf>,
+        R::TextureId: Texture + 'static,
+    {
+        self.render_frame_with_composition(
+            renderer,
+            elements,
+            clear_color,
+            frame_flags,
+            presentation_mode,
+            |tracker, renderer, target, age, elements, clear| {
+                tracker.render_output(renderer, target, age, elements, clear)
+            },
+        )
+    }
+
+    /// Like [`Self::render_frame`], with a custom composition pass for the primary plane.
+    ///
+    /// The callback runs only when a swapchain buffer is needed, after plane assignment.
+    /// Render the supplied elements with the supplied tracker and buffer age. A post-processing
+    /// pass must update the same damage on the target and return its final completion fence
+    /// together with the original element states.
+    #[profiling::function]
+    pub fn render_frame_with_composition<'a, R, E>(
+        &mut self,
+        renderer: &mut R,
+        elements: &'a [E],
+        clear_color: impl Into<Color32F>,
+        frame_flags: FrameFlags,
+        presentation_mode: PresentationMode,
+        compose: impl for<'d> FnOnce(
+            &'d mut OutputDamageTracker,
+            &mut R,
+            &mut R::Framebuffer<'_>,
+            usize,
+            &[DrmRenderElements<'a, R, E>],
+            Color32F,
+        )
+            -> Result<RenderOutputResult<'d>, OutputDamageTrackerError<R::Error>>,
+    ) -> Result<RenderFrameResult<'a, A::Buffer, F::Framebuffer, E>, RenderFrameErrorType<A, F, R>>
+    where
+        E: RenderElement<R>,
+        R: Renderer + Bind<Dmabuf>,
+        R::TextureId: Texture + 'static,
+    {
+        let mut clear_color = clear_color.into();
+
+        if !self.surface.is_active() {
+            return Err(RenderFrameErrorType::<A, F, R>::PrepareFrame(
+                FrameError::DrmError(DrmError::DeviceInactive),
+            ));
+        }
+
+        // Just reset any next state, this will put
+        // any already acquired slot back to the swapchain
+        std::mem::drop(self.next_frame.take());
+
+        // A full update can submit the previous framebuffer even without pixel damage.
+        let kind = PreparedFrameKind::for_render(self.reset_pending || self.surface.commit_pending());
+        let allow_partial_update = kind == PreparedFrameKind::Partial;
+        // Full commits also test pending connector and CRTC properties. An async flip
+        // only tests the framebuffer and cannot be used for these submissions.
+        let presentation_mode = if allow_partial_update {
+            presentation_mode
+        } else {
+            PresentationMode::VSync
+        };
+
+        let (current_size, output_scale, output_transform) = (&self.output_mode_source)
+            .try_into()
+            .map_err(OutputDamageTrackerError::OutputNoMode)?;
+
+        // Output transform is specified in surface-rotation, so inversion gives us the
+        // render transform for the output itself.
+        let output_transform = output_transform.invert();
+
+        // Geometry of the output derived from the output mode including the transform
+        // This is used to calculate the intersection between elements and the output.
+        // The renderer (and also the logic for direct scan-out) will take care of the
+        // actual transform during rendering
+        let output_geometry: Rectangle<_, Physical> =
+            Rectangle::from_size(output_transform.transform_size(current_size));
 
         let mut opaque_regions: Vec<Rectangle<i32, Physical>> = std::mem::take(&mut self.opaque_regions);
         std::mem::swap(&mut self.previous_element_states, &mut self.element_states);
@@ -2092,42 +2428,39 @@ where
             next_frame_state
         };
 
-        // We want to make sure we can actually scan-out the primary plane, so
-        // explicitly set skip to false
-        let plane_claim = self.surface.claim_plane(self.surface.plane()).ok_or_else(|| {
-            error!("failed to claim primary plane");
-            FrameError::PrimaryPlaneClaimFailed
-        })?;
-        let primary_plane_state: PlaneState<
-            <A as Allocator>::Buffer,
-            <F as ExportFramebuffer<<A as Allocator>::Buffer>>::Framebuffer,
-        > = PlaneState {
-            skip: false,
-            needs_test: false,
-            element_state: None,
-            config: Some(PlaneConfig {
-                properties: PlaneProperties {
-                    src: Rectangle::from_size(dmabuf.size()).to_f64(),
-                    dst: Rectangle::from_size(current_size),
-                    // NOTE: We do not apply the transform to the primary plane as this is handled by the dtr/renderer
-                    transform: Transform::Normal,
-                    alpha: 1.0,
-                    format: primary_plane_buffer.format(),
-                },
-                buffer: DrmScanoutBuffer {
-                    buffer: ScanoutBuffer::Swapchain(Arc::new(primary_plane_buffer)),
-                    fb,
-                },
-                damage_clips: None,
-                plane_claim,
-                sync: None,
-                color_pipeline: self.with_post_blend_reset(None),
-            }),
+        // A previous direct-scanout buffer is a valid TEST_ONLY placeholder while
+        // assigning planes. It is never rendered into or submitted for the new frame:
+        // either assignment replaces it, or a writable swapchain slot is acquired below.
+        let previous_primary = self
+            .pending_frame
+            .as_ref()
+            .map(|pending| &pending.frame)
+            .unwrap_or(&self.current_frame)
+            .plane_state(self.surface.plane());
+        let placeholder = previous_primary
+            .filter(|state| {
+                allow_partial_update
+                    // Restricted scanout compares the candidate with the actual slot,
+                    // including its modifier, so acquire it before assigning planes.
+                    && frame_flags.contains(FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY)
+                    && state
+                        .buffer()
+                        .is_some_and(|buffer| !matches!(buffer.buffer, ScanoutBuffer::Swapchain(_)))
+            })
+            .cloned();
+        let used_placeholder = placeholder.is_some();
+        let mut primary_plane_state = None;
+        let initial_primary = if let Some(mut placeholder) = placeholder {
+            placeholder.skip = false;
+            placeholder.needs_test = false;
+            placeholder.element_state = None;
+            placeholder
+        } else {
+            let state = self.acquire_primary_plane_state(current_size)?;
+            primary_plane_state = Some(state.clone());
+            state
         };
-
-        // unconditionally set the primary plane state
-        // if this would fail the test we are screwed anyway
-        next_frame_state.set_state(self.surface.plane(), primary_plane_state.clone());
+        next_frame_state.set_state(self.surface.plane(), initial_primary);
 
         // This holds all elements that are visible on the output
         // A element is considered visible if it intersects with the output geometry
@@ -2393,10 +2726,22 @@ where
             }
         }
 
+        // Assignment did not produce a new primary scanout candidate. Replace any
+        // placeholder before testing the complete state or starting rendering.
+        if primary_plane_scanout_element.is_none() && primary_plane_state.is_none() {
+            let state = self.acquire_primary_plane_state(current_size)?;
+            next_frame_state.set_state(self.surface.plane(), state.clone());
+            primary_plane_state = Some(state);
+            // Auxiliary planes were tested with the previous scanout buffer, not
+            // this composition target. Revalidate the complete combination.
+            next_frame_state.mark_configured_planes_for_test();
+        }
+
         // Cleanup old state (e.g. old dmabuffers)
         for element_state in element_states.values_mut() {
             element_state.fb_cache.cleanup();
         }
+        self.retained_framebuffers.cleanup();
         self.element_states = element_states;
         self.previous_element_states.clear();
         opaque_regions.clear();
@@ -2421,6 +2766,14 @@ where
             presentation_mode,
         ) {
             debug!(?err, "atomic test failed for frame, resetting frame");
+
+            // With deferred acquisition, even individually accepted auxiliary
+            // planes may depend on the placeholder's format/color pipeline.
+            // Falling back to a new primary target must also composite those
+            // elements; no combination tested only against the placeholder survives.
+            if used_placeholder {
+                next_frame_state.mark_element_planes_for_fallback();
+            }
 
             let mut removed_overlay_elements: Vec<(usize, &E)> = Vec::with_capacity(
                 next_frame_state
@@ -2467,7 +2820,25 @@ where
             // to make sure we actually have a slot on the primary
             // plane we can render into
             if !removed_overlay_elements.is_empty() {
-                next_frame_state.set_state(self.surface.plane(), primary_plane_state);
+                // A failed overlay can force composition even when the primary
+                // candidate itself passed. Its buffer will be replaced too, so
+                // preserve that element in the rendered stack and revoke ZeroCopy.
+                let z_index = next_frame_state
+                    .plane_state(self.surface.plane())
+                    .and_then(|state| state.element_state.as_ref())
+                    .map(|state| state.z_index)
+                    .unwrap_or(output_elements_len);
+                restore_primary_for_composition(
+                    &mut primary_plane_scanout_element,
+                    z_index,
+                    &mut removed_overlay_elements,
+                    &mut render_element_states,
+                );
+                let state = match primary_plane_state.take() {
+                    Some(state) => state,
+                    None => self.acquire_primary_plane_state(current_size)?,
+                };
+                next_frame_state.set_state(self.surface.plane(), state);
             }
 
             removed_overlay_elements.sort_by_key(|(z_index, _)| *z_index);
@@ -2477,6 +2848,12 @@ where
                 .chain(primary_plane_elements.into_iter())
                 .collect();
         }
+
+        let previous_state = self
+            .pending_frame
+            .as_ref()
+            .map(|pending| &pending.frame)
+            .unwrap_or(&self.current_frame);
 
         // If a plane has been moved or no longer has a buffer we need to report that as damage
         for (handle, previous_plane_state) in previous_state.planes.iter() {
@@ -2626,9 +3003,14 @@ where
             let mut framebuffer = renderer
                 .bind(&mut dmabuf)
                 .map_err(|err| RenderFrameError::RenderFrame(OutputDamageTrackerError::Rendering(err)))?;
-            let render_res =
-                self.damage_tracker
-                    .render_output(renderer, &mut framebuffer, age, &elements, clear_color);
+            let render_res = compose(
+                &mut self.damage_tracker,
+                renderer,
+                &mut framebuffer,
+                age,
+                &elements,
+                clear_color,
+            );
 
             // restore the renderer debug flags
             renderer.set_debug_flags(renderer_debug_flags);
@@ -2688,8 +3070,10 @@ where
                             // Here we need to apply the output_transform to the damage since we
                             // haven't rotated our framebuffer. dst is already in the same
                             // coordinate space src is, so no transform needed.
-                            config.damage_clips = PlaneDamageClips::from_damage(
-                                self.surface.device_fd(),
+                            config.damage_clips = cached_damage_clips(
+                                &self.surface,
+                                &self.plane_damage_cache,
+                                self.surface.plane(),
                                 config.properties.src,
                                 config.properties.dst,
                                 Transform::Normal,
@@ -2761,8 +3145,7 @@ where
         };
 
         // if the update only contains a cursor position update, skip it for vrr
-        if frame_flags.contains(FrameFlags::SKIP_CURSOR_ONLY_UPDATES)
-            && allow_partial_update
+        if kind.can_skip_cursor_only_updates(frame_flags)
             && next_frame_state.planes.iter().all(|(plane, state)| {
                 state.skip
                     || (self.planes.cursor.iter().any(|p| *plane == p.handle)
@@ -2821,11 +3204,7 @@ where
         };
 
         let next_frame = PreparedFrame {
-            kind: if allow_partial_update {
-                PreparedFrameKind::Partial
-            } else {
-                PreparedFrameKind::Full
-            },
+            kind,
             frame: next_frame_state,
             presentation_mode,
         };
@@ -2876,17 +3255,8 @@ where
             return Err(FrameErrorType::<A, F>::EmptyFrame);
         }
 
-        if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
-            if !plane_state.skip {
-                let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-                    ScanoutBuffer::Swapchain(slot) => Some(slot),
-                    _ => None,
-                });
-
-                if let Some(slot) = slot {
-                    self.swapchain.submitted(slot);
-                }
-            }
+        if let Some(slot) = prepared_frame.frame.rendered_primary(self.surface.plane()) {
+            self.swapchain.submitted(slot);
         }
 
         self.queued_frame = Some(QueuedFrame {
@@ -2950,17 +3320,8 @@ where
             return Err(FrameErrorType::<A, F>::EmptyFrame);
         }
 
-        if let Some(plane_state) = prepared_frame.frame.plane_state(self.surface.plane()) {
-            if !plane_state.skip {
-                let slot = plane_state.buffer().and_then(|config| match &config.buffer {
-                    ScanoutBuffer::Swapchain(slot) => Some(slot),
-                    _ => None,
-                });
-
-                if let Some(slot) = slot {
-                    self.swapchain.submitted(slot);
-                }
-            }
+        if let Some(slot) = prepared_frame.frame.rendered_primary(self.surface.plane()) {
+            self.swapchain.submitted(slot);
         }
 
         let flip = prepared_frame
@@ -2968,7 +3329,7 @@ where
             .commit(&self.surface, self.supports_fencing, false)
             .map(|_| PresentationMode::VSync);
 
-        let res = self.handle_flip(&prepared_frame, flip);
+        let res = self.handle_flip(&mut prepared_frame, flip);
 
         if res.is_ok() {
             self.queued_frame = None;
@@ -2986,13 +3347,44 @@ where
     /// It is recommended to call this function after this used [`Session`](crate::backend::session::Session)
     /// gets re-activated / VT switched to.
     ///
-    /// Usually you do not need to call this in other circumstances, but if
-    /// the state of the crtc is modified elsewhere, you may call this function
-    /// to reset it's internal state.
+    /// If the CRTC has lost its mode and all connectors, the old page flip may never
+    /// arrive. In this case old frames are discarded as in [`Self::clear`], without
+    /// issuing a second modeset. Check [`Self::pending_frame`] before awaiting a flip.
     pub fn reset_state(&mut self) -> Result<(), DrmError> {
-        self.surface.reset_state()?;
+        self.plane_damage_cache.get_mut().clear();
+        self.retained_framebuffers.entries.clear();
+        self.forget_failed_planes();
+        // Re-reading hardware state can fail partway through (for example after a VT switch).
+        // In that case the old frame must still not authorize skipping the next plane test.
         self.reset_pending = true;
-        Ok(())
+        self.current_frame.presentation_state = None;
+        if let Some(pending) = &mut self.pending_frame {
+            pending.frame.presentation_state = None;
+        }
+        let reset = self.surface.reset_state();
+        // Rebuilding property blobs can fail after reading a disabled CRTC. On error
+        // require a fresh kernel read before abandoning a pending flip. Never infer a
+        // disable from a stale or partially updated software snapshot.
+        let disabled = if reset.is_ok() {
+            self.surface.current_mode().size() == (0, 0)
+                && self.surface.current_connectors().into_iter().next().is_none()
+        } else {
+            self.pending_frame.is_some()
+                && self.surface.is_active()
+                && self
+                    .surface
+                    .get_crtc(self.surface.crtc())
+                    .is_ok_and(|info| info.mode().is_none())
+        };
+        if disabled {
+            PreparedFrame::discard_after_disable(
+                &mut self.current_frame,
+                &mut self.pending_frame,
+                &mut self.queued_frame,
+                &mut self.next_frame,
+            );
+        }
+        reset
     }
 
     #[profiling::function]
@@ -3071,7 +3463,7 @@ where
             }
         };
 
-        let res = self.handle_flip(&prepared_frame, flip);
+        let res = self.handle_flip(&mut prepared_frame, flip);
 
         if let Ok(presentation_mode) = res {
             self.pending_frame = Some(PendingFrame {
@@ -3086,15 +3478,14 @@ where
 
     fn handle_flip(
         &mut self,
-        prepared_frame: &PreparedFrame<A, F>,
+        prepared_frame: &mut PreparedFrame<A, F>,
         flip: Result<PresentationMode, crate::backend::drm::error::Error>,
     ) -> FrameResult<PresentationMode, A, F> {
+        prepared_frame
+            .frame
+            .finish_swapchain_flip(self.surface.plane(), &mut self.swapchain, &flip);
         match flip {
-            Ok(_) => {
-                if prepared_frame.kind == PreparedFrameKind::Full {
-                    self.reset_pending = false;
-                }
-            }
+            Ok(mode) => prepared_frame.submitted(&mut self.reset_pending, mode, self.surface.vrr_enabled()),
             Err(crate::backend::drm::error::Error::Access(ref access))
                 if access.source.kind() == ErrorKind::InvalidInput =>
             {
@@ -3116,7 +3507,7 @@ where
 
                 if let Some(primary_plane_element_state) = primary_plane_element_state {
                     for instance in primary_plane_element_state.instances.iter_mut() {
-                        instance.failed_planes.primary = true;
+                        instance.failed_planes.primary = Some(PrimaryPlaneFailure::Scanout);
                     }
                 }
             }
@@ -3147,22 +3538,27 @@ where
     /// *Note*: Needs to be called, after the vblank event of the matching [`DrmDevice`](super::DrmDevice)
     /// was received after calling [`DrmCompositor::queue_frame`] on this surface.
     /// Otherwise the underlying swapchain will run out of buffers eventually.
-    #[profiling::function]
     pub fn frame_submitted(&mut self) -> FrameResult<U, A, F> {
-        let Some(PendingFrame {
-            mut frame, user_data, ..
-        }) = self.pending_frame.take()
-        else {
-            return Err(FrameError::EmptyFrame);
-        };
+        let (data, submission) = self.frame_submitted_with_result().ok_or(FrameError::EmptyFrame)?;
+        submission.map(|()| data)
+    }
 
+    /// Complete the pending flip as in [`Self::frame_submitted`], keeping its user data
+    /// even if submission of the next queued frame fails. Returns `None` if no flip was
+    /// pending. The result is `Ok(())` if there was no queued frame or it was submitted.
+    #[profiling::function]
+    pub fn frame_submitted_with_result(&mut self) -> Option<(U, FrameResult<(), A, F>)> {
+        let PendingFrame {
+            mut frame, user_data, ..
+        } = self.pending_frame.take()?;
         std::mem::swap(&mut frame, &mut self.current_frame);
         self.update_post_blend_draining();
-        if self.queued_frame.is_some() {
-            self.submit()?;
-        }
-
-        Ok(user_data)
+        let submission = if self.queued_frame.is_some() {
+            self.submit().map(|_| ())
+        } else {
+            Ok(())
+        };
+        Some((user_data, submission))
     }
 
     /// Reset the underlying buffers
@@ -3279,11 +3675,24 @@ where
 
     /// Tries to set variable refresh rate (VRR) for the next frame.
     ///
-    /// Doing so might cause the next frame to trigger a modeset.
-    /// Check [`DrmCompositor::vrr_supported`], which indicates if VRR can be
-    /// used without a modeset on the attached connectors.
+    /// After a change, schedule a redraw even on an idle output. The compositor will
+    /// return a non-empty frame until a full update succeeds, even without damage.
+    /// The update may require a modeset. See [`Self::vrr_supported`].
     pub fn use_vrr(&mut self, vrr: bool) -> FrameResult<(), A, F> {
-        self.surface.use_vrr(vrr).map_err(FrameError::DrmError)
+        let previous = self.surface.vrr_enabled();
+        let staged = self.surface.use_vrr(vrr).map(|()| self.surface.vrr_enabled());
+        let changed = PreparedFrame::stage_vrr_update(
+            previous,
+            staged,
+            &mut self.reset_pending,
+            &mut self.queued_frame,
+            &mut self.next_frame,
+        )
+        .map_err(FrameError::DrmError)?;
+        if changed {
+            self.forget_failed_planes();
+        }
+        Ok(())
     }
 
     /// Returns the colorspaces supported by the given connector's `Colorspace` property.
@@ -3301,6 +3710,15 @@ where
     pub fn hdr_metadata_supported(&self, conn: connector::Handle) -> FrameResult<bool, A, F> {
         self.surface
             .hdr_metadata_supported(conn)
+            .map_err(FrameError::DrmError)
+    }
+
+    /// Returns whether the connector exposes NVIDIA's `NV_HDMI_VSIF_METADATA` property.
+    ///
+    /// See [`DrmSurface::hdmi_vsif_supported`] for more details.
+    pub fn hdmi_vsif_supported(&self, conn: connector::Handle) -> FrameResult<bool, A, F> {
+        self.surface
+            .hdmi_vsif_supported(conn)
             .map_err(FrameError::DrmError)
     }
 
@@ -3544,18 +3962,10 @@ where
         Some((lut?, size?))
     }
 
-    /// Previously recorded scan-out failures may have been transform-related; forget them so
-    /// planes are re-tested.
+    /// Cached failures bypass plane tests even on a full update. Invalidate them when
+    /// the output state or color transforms change independently of plane properties.
     fn forget_failed_planes(&mut self) {
-        for state in self
-            .element_states
-            .values_mut()
-            .chain(self.previous_element_states.values_mut())
-        {
-            for instance in &mut state.instances {
-                instance.failed_planes = Default::default();
-            }
-        }
+        ElementState::forget_failed_planes(&mut self.element_states, &mut self.previous_element_states);
     }
 
     /// Adds the CRTC gamma LUT reset to a primary plane pipeline while the compositor owns the
@@ -3572,12 +3982,12 @@ where
         };
         match pipeline {
             None => Some(reset.clone()),
-            Some(pipeline) => Some(Arc::new(ResolvedColorPipeline::with_gamma_lut(
+            Some(pipeline) => Some(self.gamma_pipeline_cache.borrow_mut().resolve(
                 Some(&pipeline),
                 self.surface.crtc().into(),
                 gamma_lut_prop,
                 None,
-            ))),
+            )),
         }
     }
 
@@ -3610,12 +4020,12 @@ where
         } else {
             Some(self.resolve_color_transform(primary, format, transform)?)
         };
-        Some(Arc::new(ResolvedColorPipeline::with_gamma_lut(
-            base.as_deref(),
+        Some(self.gamma_pipeline_cache.borrow_mut().resolve(
+            base.as_ref(),
             self.surface.crtc().into(),
             gamma_lut_prop,
             Some(&state.lut),
-        )))
+        ))
     }
 
     /// Ends draining once a frame resetting the gamma LUT has been committed.
@@ -3652,16 +4062,49 @@ where
         self.surface.current_color_state()
     }
 
-    /// Stages a new [`ConnectorColorState`] (colorspace, HDR metadata, max bpc) to be applied
+    /// Stages a new [`ConnectorColorState`] (colorspace, HDR metadata, HDMI VSIF, max bpc) to be applied
     /// with the next queued frame.
     ///
     /// A changed color state upgrades the next frame submission to a full atomic modeset
     /// commit, so the connector color properties are applied in a *single* atomic commit
     /// together with the mode, CRTC and plane state.
     ///
-    /// See [`DrmSurface::use_color_state`] for more details.
+    /// Tests the state with an unused swapchain framebuffer in this compositor's actual
+    /// format and modifier, resetting other owned planes for the test. The buffer is neither
+    /// rendered into nor submitted, and buffers still in flight are never acquired.
+    ///
+    /// See [`DrmSurface::use_color_state_with_planes`] for more details.
     pub fn use_color_state(&mut self, state: ConnectorColorState) -> FrameResult<(), A, F> {
-        self.surface.use_color_state(state).map_err(FrameError::DrmError)
+        if !self.surface.is_active() {
+            return Err(FrameError::DrmError(DrmError::DeviceInactive));
+        }
+        if self.surface.is_legacy() {
+            return self.surface.use_color_state(state).map_err(FrameError::DrmError);
+        }
+        if self.surface.pending_color_state() == state {
+            return Ok(());
+        }
+        let mode = self.surface.pending_mode();
+        let size = Size::from((i32::from(mode.size().0), i32::from(mode.size().1)));
+        let primary = self.acquire_primary_plane_state(size)?;
+        let format = primary.config.as_ref().unwrap().properties.format;
+        let mut test_frame = FrameState::from_planes(self.surface.plane(), &self.planes);
+        test_frame.set_state(self.surface.plane(), primary);
+        let planes = test_frame
+            .build_planes(&self.surface, self.supports_fencing, false)
+            .into_iter()
+            .collect::<Vec<_>>();
+        self.surface
+            .use_color_state_with_planes(state, &planes)
+            .map_err(|err| {
+                warn!(
+                    ?state,
+                    ?format,
+                    ?err,
+                    "Connector color test failed with composition framebuffer"
+                );
+                FrameError::DrmError(err)
+            })
     }
 
     /// Set the [`DebugFlags`] to use
@@ -3921,15 +4364,14 @@ where
             return Err(None);
         }
 
-        if element_config.failed_planes.primary {
-            // Note: This might not be completely correct, but it is easier than remembering
-            // why it failed. But it should not be wrong either, so...
-            let rendering_reason = if presentation_mode == PresentationMode::Async {
-                RenderingReason::AsyncScanoutFailed
-            } else {
-                RenderingReason::ScanoutFailed
-            };
-            return Err(Some(rendering_reason));
+        if let Some(failure) = element_config
+            .failed_planes
+            .primary
+            .filter(|failure| failure.applies_to(presentation_mode))
+        {
+            // A cached rejection must retain its cause. In particular, unsupported color
+            // transforms never reached an atomic test and must not become ScanoutFailed.
+            return Err(failure.rendering_reason(presentation_mode));
         }
 
         let res = self.try_assign_plane(
@@ -3941,8 +4383,8 @@ where
             presentation_mode,
         );
 
-        if res.is_err() {
-            element_config.failed_planes.primary = true;
+        if let Err(reason) = &res {
+            element_config.failed_planes.primary = Some((*reason).into());
         }
 
         res
@@ -4530,21 +4972,26 @@ where
 
         if cached_fb.is_none() {
             trace!(
-                "no cached fb, exporting new fb for element {:?} underlying storage {:?}",
+                "no per-element cached fb for element {:?} underlying storage {:?}",
                 element_id, &underlying_storage
             );
 
-            let fb = self
-                .framebuffer_exporter
-                .add_framebuffer(self.surface.device_fd(), export_buffer, allow_opaque_fallback)
-                .map_err(|err| {
-                    debug!("failed to add framebuffer: {:?}", err);
-                    ExportBufferError::ExportFailed
-                })
-                .and_then(|fb| {
-                    fb.map(|fb| CachedDrmFramebuffer::new(DrmFramebuffer::Exporter(fb)))
-                        .ok_or(ExportBufferError::Unsupported)
-                });
+            // can_add_framebuffer() was checked above, including any current device/node
+            // policy. Reusing an import must not bypass that decision.
+            let fb = if let Some(fb) = self.retained_framebuffers.get(&element_cache_key) {
+                Ok(fb)
+            } else {
+                self.framebuffer_exporter
+                    .add_framebuffer(self.surface.device_fd(), export_buffer, allow_opaque_fallback)
+                    .map_err(|err| {
+                        debug!("failed to add framebuffer: {:?}", err);
+                        ExportBufferError::ExportFailed
+                    })
+                    .and_then(|fb| {
+                        fb.map(|fb| CachedDrmFramebuffer::new(DrmFramebuffer::Exporter(fb)))
+                            .ok_or(ExportBufferError::Unsupported)
+                    })
+            };
 
             if fb.is_err() {
                 debug!(
@@ -4563,6 +5010,7 @@ where
 
         let fb: &CachedDrmFramebuffer<<F as ExportFramebuffer<<A as Allocator>::Buffer>>::Framebuffer> =
             element_fb_cache.get(&element_cache_key).unwrap()?;
+        self.retained_framebuffers.insert(element_cache_key, fb.clone());
 
         let src = element.src();
         let dst = output_transform.transform_rect_in(element_geometry, &output_geometry.size);
@@ -4779,10 +5227,9 @@ where
             other_geometry.overlaps(element_config.geometry)
         });
 
-        let primary_plane_has_alpha = frame_state
-            .plane_buffer(self.surface.plane())
-            .map(|state| has_alpha(state.format().code))
-            .unwrap_or(false);
+        // An underlay forces primary-plane composition. Its hole must therefore be
+        // visible through the swapchain framebuffer, regardless of a scanout placeholder.
+        let primary_plane_has_alpha = !self.primary_is_opaque && has_alpha(self.swapchain.format());
 
         let previous_frame_state = self
             .pending_frame
@@ -5052,8 +5499,10 @@ where
         // scale computation as it's already in physical space.
         let transform = element.transform().invert();
         let damage_clips = if has_element_damage {
-            PlaneDamageClips::from_damage(
-                self.surface.device_fd(),
+            cached_damage_clips(
+                &self.surface,
+                &self.plane_damage_cache,
+                plane.handle,
                 element_config.properties.src,
                 element_config.geometry,
                 transform,
@@ -5118,14 +5567,19 @@ where
             config: Some(config),
         };
 
-        // In case we try to change the presentation mode we have to re-test
-        let presentation_mode_unchanged = self
-            .pending_frame
-            .as_ref()
-            .map(|frame| frame.presentation_mode == presentation_mode)
-            .unwrap_or(false);
+        // The previous state may already have moved from pending_frame to current_frame after
+        // vblank. Keep its accepted mode with the frame so that this common case can reuse the
+        // test too. VRR changes can require re-testing even without a pending modeset.
+        let can_skip_test = previous_state.can_skip_plane_test(
+            is_compatible,
+            !self.reset_pending && !self.surface.commit_pending(),
+            FramePresentationState {
+                mode: presentation_mode,
+                vrr: self.surface.vrr_enabled(),
+            },
+        );
 
-        let res = if is_compatible && presentation_mode_unchanged {
+        let res = if can_skip_test {
             trace!(
                 "skipping atomic test for compatible element {:?} on {:?} with zpos {:?}",
                 element_id, plane.handle, plane.zpos,
@@ -5192,17 +5646,45 @@ where
     /// Calling [`queue_frame`][Self::queue_frame] will re-enable.
     pub fn clear(&mut self) -> Result<(), DrmError> {
         self.surface.clear()?;
+        self.plane_damage_cache.get_mut().clear();
+        self.retained_framebuffers.entries.clear();
+        self.forget_failed_planes();
 
-        self.current_frame
-            .planes
-            .iter_mut()
-            .for_each(|(_, state)| *state = Default::default());
-        self.pending_frame = None;
-        self.queued_frame = None;
-        self.next_frame = None;
+        PreparedFrame::discard_after_disable(
+            &mut self.current_frame,
+            &mut self.pending_frame,
+            &mut self.queued_frame,
+            &mut self.next_frame,
+        );
 
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_damage_clips(
+    surface: &DrmSurface,
+    caches: &RefCell<HashMap<plane::Handle, Option<DamageClipsCache<PlaneDamageClips>>>>,
+    plane: plane::Handle,
+    src: Rectangle<f64, BufferCoords>,
+    dst: Rectangle<i32, Physical>,
+    dst_transform: Transform,
+    damage_transform: Transform,
+    damage: impl IntoIterator<Item = Rectangle<i32, Physical>>,
+) -> std::io::Result<Option<PlaneDamageClips>> {
+    let mut caches = caches.borrow_mut();
+    let cache = caches.entry(plane).or_insert_with(|| {
+        let supported =
+            !surface.is_legacy() && plane_has_property(surface, plane, "FB_DAMAGE_CLIPS").unwrap_or(true);
+        supported.then(DamageClipsCache::default)
+    });
+    let Some(cache) = cache else {
+        return Ok(None);
+    };
+    let rects = damage_clip_rects(src, dst, dst_transform, damage_transform, damage);
+    cache.get_or_create(rects, |rects| {
+        PlaneDamageClips::from_rects(surface.device_fd(), rects)
+    })
 }
 
 /// Upper bound for the resolved-color-pipeline cache; entries are keyed by (plane, transform)

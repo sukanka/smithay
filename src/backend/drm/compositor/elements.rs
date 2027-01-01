@@ -9,12 +9,14 @@ use crate::{
 };
 
 render_elements! {
+    #[derive(Debug)]
     pub DrmRenderElements<'a, R, E>;
     Holepunch=HolepunchRenderElement,
     Overlay=OverlayPlaneElement,
     Other=&'a E,
 }
 
+#[derive(Debug)]
 pub struct HolepunchRenderElement {
     id: Id,
     geometry: Rectangle<i32, Physical>,
@@ -86,6 +88,7 @@ impl Element for HolepunchRenderElement {
     }
 }
 
+#[derive(Debug)]
 pub struct OverlayPlaneElement {
     id: Id,
     geometry: Rectangle<i32, Physical>,
