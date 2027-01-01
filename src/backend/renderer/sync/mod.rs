@@ -3,10 +3,18 @@ use std::{error::Error, fmt, os::unix::io::OwnedFd, sync::Arc};
 
 use downcast_rs::{Downcast, impl_downcast};
 
-#[cfg(any(feature = "backend_egl", feature = "backend_drm", feature = "renderer_vulkan"))]
+#[cfg(any(
+    feature = "backend_egl",
+    all(feature = "backend_drm", feature = "wayland_frontend"),
+    feature = "renderer_vulkan"
+))]
 pub(crate) const FAILED_WAIT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
-#[cfg(any(feature = "backend_egl", feature = "backend_drm", feature = "renderer_vulkan"))]
+#[cfg(any(
+    feature = "backend_egl",
+    all(feature = "backend_drm", feature = "wayland_frontend"),
+    feature = "renderer_vulkan"
+))]
 pub(crate) fn failed_wait(err: impl fmt::Debug) -> Interrupted {
     use std::{sync::Mutex, time::Instant};
 
@@ -27,7 +35,7 @@ pub(crate) fn failed_wait(err: impl fmt::Debug) -> Interrupted {
 #[cfg(feature = "backend_egl")]
 mod egl;
 
-#[cfg(feature = "backend_drm")]
+#[cfg(all(feature = "backend_drm", feature = "wayland_frontend"))]
 pub(crate) mod sync_file;
 
 /// Waiting for the fence was interrupted for an unknown reason.

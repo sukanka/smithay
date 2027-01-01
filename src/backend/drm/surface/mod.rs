@@ -140,17 +140,20 @@ pub(super) fn damage_clip_rects(
 
 /// A small per-plane cache. Bounding both entries and rectangles avoids retaining arbitrary
 /// client damage indefinitely. The value owns its blob independently of any in-flight frame.
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
 #[derive(Debug)]
 pub(super) struct DamageClipsCache<T> {
     entries: Vec<(Vec<[i32; 4]>, T)>,
 }
 
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
 impl<T> Default for DamageClipsCache<T> {
     fn default() -> Self {
         Self { entries: Vec::new() }
     }
 }
 
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
 impl<T: Clone> DamageClipsCache<T> {
     pub(super) fn get_or_create(
         &mut self,

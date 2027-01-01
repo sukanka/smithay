@@ -590,6 +590,7 @@ impl ScanoutColorTransform {
             pipeline_id: pipeline.id,
             props: Vec::new(),
             blobs: Vec::new(),
+            #[cfg(any(test, all(feature = "wayland_frontend", feature = "backend_gbm")))]
             post_blend: None,
         };
         for (op, plan) in pipeline.ops.iter().zip(plan) {
@@ -916,6 +917,7 @@ pub struct PostBlendEncode {
     pub linear_max: f64,
 }
 
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
 impl PostBlendEncode {
     /// Creates the `GAMMA_LUT` blob (`struct drm_color_lut` entries) for this encode.
     pub(super) fn create_gamma_lut(&self, device: &DrmDeviceFd, size: u32) -> Option<Arc<OwnedBlob>> {
@@ -933,6 +935,7 @@ impl PostBlendEncode {
     }
 }
 
+#[cfg(all(feature = "wayland_frontend", feature = "backend_gbm"))]
 fn to_unorm16(value: f64) -> u16 {
     (value.clamp(0.0, 1.0) * f64::from(u16::MAX)).round() as u16
 }
@@ -958,17 +961,20 @@ pub struct ResolvedColorPipeline {
     blobs: Vec<Arc<OwnedBlob>>,
     /// `Some(true)` if this carries a post-blend encode on the CRTC, `Some(false)` if it
     /// resets the CRTC gamma LUT.
+    #[cfg(any(test, all(feature = "wayland_frontend", feature = "backend_gbm")))]
     post_blend: Option<bool>,
 }
 
 /// Retains immutable base + CRTC gamma combinations across frames. Strong identities
 /// prevent blob or allocation address reuse from aliasing an earlier combination; the
 /// small bound also limits how many obsolete pipelines and LUTs can remain alive.
+#[cfg(any(test, all(feature = "wayland_frontend", feature = "backend_gbm")))]
 #[derive(Debug, Default)]
 pub(super) struct GammaPipelineCache {
     entries: Vec<GammaPipelineEntry>,
 }
 
+#[cfg(any(test, all(feature = "wayland_frontend", feature = "backend_gbm")))]
 #[derive(Debug)]
 struct GammaPipelineEntry {
     base: Option<Arc<ResolvedColorPipeline>>,
@@ -978,6 +984,7 @@ struct GammaPipelineEntry {
     resolved: Arc<ResolvedColorPipeline>,
 }
 
+#[cfg(any(test, all(feature = "wayland_frontend", feature = "backend_gbm")))]
 impl GammaPipelineCache {
     const CAPACITY: usize = 8;
 
@@ -1039,12 +1046,14 @@ impl ResolvedColorPipeline {
 
     /// Whether this carries a post-blend encode (`Some(true)`) or a reset of it
     /// (`Some(false)`) on the CRTC gamma LUT.
+    #[cfg(any(test, all(feature = "wayland_frontend", feature = "backend_gbm")))]
     pub(super) fn post_blend(&self) -> Option<bool> {
         self.post_blend
     }
 
     /// A copy of `base` (or of a bypassed pipeline if `None`) that also sets the CRTC's
     /// `GAMMA_LUT` to `lut`, or resets it to no LUT.
+    #[cfg(any(test, all(feature = "wayland_frontend", feature = "backend_gbm")))]
     pub(super) fn with_gamma_lut(
         base: Option<&ResolvedColorPipeline>,
         crtc: RawResourceHandle,
