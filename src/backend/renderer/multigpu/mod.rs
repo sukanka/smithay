@@ -42,9 +42,11 @@
 use aliasable::boxed::AliasableBox;
 use std::{
     any::Any,
+    cell::RefCell,
     collections::HashMap,
     fmt,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -66,7 +68,7 @@ use crate::{
         allocator::{
             Allocator, Buffer as BufferTrait, Format, Fourcc, Modifier,
             dmabuf::{AnyError, Dmabuf},
-            format::{FormatSet, get_bpp},
+            format::{FormatSet, get_bpp, get_depth, has_alpha},
         },
         drm::DrmNode,
         renderer::FrameContext,
@@ -88,7 +90,7 @@ pub mod vulkan;
 pub struct GpuManager<A: GraphicsApi> {
     api: A,
     devices: Vec<A::Device>,
-    dmabuf_cache: HashMap<(DrmNode, DrmNode), Option<(bool, Dmabuf)>>,
+    dmabuf_cache: HashMap<(DrmNode, DrmNode), SharedBufferCache>,
     span: tracing::Span,
 }
 
@@ -236,10 +238,17 @@ impl<A: GraphicsApi> GpuManager<A> {
         })
     }
 
+    fn enumerate_devices(&mut self) -> Result<(), A::Error> {
+        self.api.enumerate(&mut self.devices)?;
+        let nodes: Vec<_> = self.devices.iter().map(|device| *device.node()).collect();
+        retain_live_buffer_pairs(&mut self.dmabuf_cache, &nodes);
+        Ok(())
+    }
+
     /// Get all devices enumerated by the API.
     pub fn devices(&mut self) -> Result<impl Iterator<Item = &A::Device>, A::Error> {
         if self.api.needs_enumeration() {
-            self.api.enumerate(&mut self.devices)?;
+            self.enumerate_devices()?;
         }
         Ok(self.devices.iter())
     }
@@ -247,7 +256,7 @@ impl<A: GraphicsApi> GpuManager<A> {
     /// Get all devices enumerated by the API.
     pub fn devices_mut(&mut self) -> Result<impl Iterator<Item = &mut A::Device>, A::Error> {
         if self.api.needs_enumeration() {
-            self.api.enumerate(&mut self.devices)?;
+            self.enumerate_devices()?;
         }
         Ok(self.devices.iter_mut())
     }
@@ -294,9 +303,7 @@ impl<A: GraphicsApi> GpuManager<A> {
         device: &DrmNode,
     ) -> Result<MultiRenderer<'api, 'api, A, A>, Error<A, A>> {
         if !self.devices.iter().any(|dev| dev.node() == device) || self.api.needs_enumeration() {
-            self.api
-                .enumerate(&mut self.devices)
-                .map_err(Error::RenderApiError)?;
+            self.enumerate_devices().map_err(Error::RenderApiError)?;
         }
 
         if !self.devices.iter().any(|dev| dev.node() == device) {
@@ -341,9 +348,7 @@ impl<A: GraphicsApi> GpuManager<A> {
             || !self.devices.iter().any(|device| device.node() == target_device)
             || self.api.needs_enumeration()
         {
-            self.api
-                .enumerate(&mut self.devices)
-                .map_err(Error::RenderApiError)?;
+            self.enumerate_devices().map_err(Error::RenderApiError)?;
         }
 
         if !self.devices.iter().any(|device| device.node() == render_device) {
@@ -369,6 +374,7 @@ impl<A: GraphicsApi> GpuManager<A> {
                     cached_buffer: self
                         .dmabuf_cache
                         .entry((*render_device, *target_device))
+                        .and_modify(|cache| cache.foreign_source = false)
                         .or_default(),
                     format: copy_format,
                 }),
@@ -411,10 +417,14 @@ impl<A: GraphicsApi> GpuManager<A> {
             .any(|device| device.node() == render_device)
             || render_api.api.needs_enumeration()
         {
-            render_api
-                .api
-                .enumerate(&mut render_api.devices)
-                .map_err(Error::RenderApiError)?;
+            // This cache lives on the target manager, so also retire pairs whose
+            // source was removed from the separate render manager.
+            let previous_nodes: Vec<_> = render_api.devices.iter().map(|device| *device.node()).collect();
+            render_api.enumerate_devices().map_err(Error::RenderApiError)?;
+            target_api.dmabuf_cache.retain(|(source, _), _| {
+                !previous_nodes.contains(source)
+                    || render_api.devices.iter().any(|device| device.node() == source)
+            });
         }
 
         if !target_api
@@ -423,10 +433,7 @@ impl<A: GraphicsApi> GpuManager<A> {
             .any(|device| device.node() == target_device)
             || target_api.api.needs_enumeration()
         {
-            target_api
-                .api
-                .enumerate(&mut target_api.devices)
-                .map_err(Error::TargetApiError)?;
+            target_api.enumerate_devices().map_err(Error::TargetApiError)?;
         }
 
         if !render_api
@@ -462,7 +469,11 @@ impl<A: GraphicsApi> GpuManager<A> {
                     cached_buffer: target_api
                         .dmabuf_cache
                         .entry((*render_device, *target_device))
-                        .or_default(),
+                        .and_modify(|cache| cache.foreign_source = true)
+                        .or_insert_with(|| SharedBufferCache {
+                            foreign_source: true,
+                            ..Default::default()
+                        }),
                     format: copy_format,
                 }),
                 other_renderers: others,
@@ -540,8 +551,10 @@ impl<A: GraphicsApi> GpuManager<A> {
                                 },
                             );
 
-                            if let Err(err) = self.early_import_buffer(target, buffer, states, &buffer_damage)
-                            {
+                            let imported = buffer.with_read_source(|| {
+                                self.early_import_buffer(target, buffer, states, &buffer_damage)
+                            });
+                            if let Err(err) = imported {
                                 result = Err(err);
                             }
                         }
@@ -851,6 +864,25 @@ impl<'render, 'target, R: GraphicsApi, T: GraphicsApi> MultiRenderer<'render, 't
     }
 }
 
+impl<A: GraphicsApi> MultiRenderer<'_, '_, A, A> {
+    /// Bind an intermediate on the render device, even when the output is on a different GPU.
+    /// The frame still imports and synchronizes multi-GPU textures, but skips the output copy.
+    pub fn bind_on_render_device<'a, B>(
+        &mut self,
+        buffer: &'a mut B,
+    ) -> Result<MultiFramebuffer<'a, A>, Error<A, A>>
+    where
+        <A::Device as ApiDevice>::Renderer: Bind<B>,
+    {
+        self.render
+            .renderer_mut()
+            .bind(buffer)
+            .map(MultiFramebufferInternal::Render)
+            .map(MultiFramebuffer)
+            .map_err(Error::Render)
+    }
+}
+
 /// A Framebuffer of a [`MultiRenderer`].
 pub struct MultiFramebuffer<'buffer, T: GraphicsApi>(MultiFramebufferInternal<'buffer, T>);
 enum MultiFramebufferInternal<'buffer, T: GraphicsApi> {
@@ -952,12 +984,13 @@ where
     dst_transform: Transform,
     size: Size<i32, Physical>,
     damage: Vec<Rectangle<i32, Physical>>,
+    sampled_dma_textures: Vec<(MultiTexture, Dmabuf)>,
     span: tracing::span::EnteredSpan,
 }
 
 struct TargetData<'target, T: GraphicsApi> {
     device: &'target mut T::Device,
-    cached_buffer: &'target mut Option<(bool, Dmabuf)>,
+    cached_buffer: &'target mut SharedBufferCache,
     format: Fourcc,
 }
 
@@ -1231,19 +1264,40 @@ where
     where
         'buffer: 'frame,
     {
-        let target_state = if let Some(target) = self.target.as_mut() {
+        let copy_to_target = matches!(framebuffer.0, MultiFramebufferInternal::Target(_));
+        let target_state = if let Some(target) = self.target.as_mut().filter(|_| copy_to_target) {
             let buffer_size = size.to_logical(1).to_buffer(1, Transform::Normal);
 
-            if let Some((_, dmabuf)) = &target.cached_buffer {
-                if dmabuf.size() != buffer_size || BufferTrait::format(dmabuf).code != target.format {
-                    *target.cached_buffer = None;
-                }
-            };
+            target.cached_buffer.select(LayoutKey {
+                source: self.render.renderer().context_id().map::<MultiTexture>().erased(),
+                target: target
+                    .device
+                    .renderer()
+                    .context_id()
+                    .map::<MultiTexture>()
+                    .erased(),
+                size: buffer_size,
+                format: target.format,
+            });
 
-            if target.cached_buffer.is_none() {
+            // A transient failure must not pin the CPU path forever. Preserve
+            // the existing fallback buffer if renegotiation still fails.
+            if target
+                .cached_buffer
+                .current()
+                .as_ref()
+                .is_some_and(|(direct, _, attempted)| !direct && attempted.elapsed() >= DMA_RETRY_INTERVAL)
+            {
+                match create_shared_dma_framebuffer::<R, T>(buffer_size, self.render, target) {
+                    Ok(dmabuf) => *target.cached_buffer.current_mut() = Some((true, dmabuf, Instant::now())),
+                    Err(_) => target.cached_buffer.current_mut().as_mut().unwrap().2 = Instant::now(),
+                }
+            }
+
+            if target.cached_buffer.current().is_none() {
                 match create_shared_dma_framebuffer::<R, T>(buffer_size, self.render, target) {
                     Ok(dmabuf) => {
-                        *target.cached_buffer = Some((true, dmabuf));
+                        *target.cached_buffer.current_mut() = Some((true, dmabuf, Instant::now()));
                     }
                     Err(err) => {
                         warn!(
@@ -1284,13 +1338,13 @@ where
                             // drop everything
                         }
 
-                        *target.cached_buffer = Some((false, dmabuf));
+                        *target.cached_buffer.current_mut() = Some((false, dmabuf, Instant::now()));
                     }
                 }
             };
 
             // try to import on target node
-            let (direct, dmabuf) = target.cached_buffer.as_mut().unwrap();
+            let (direct, dmabuf, _) = target.cached_buffer.current_mut().as_mut().unwrap();
             // TODO: We could cache that texture all the way back to the GpuManager in a HashMap<WeakDmabuf, Texture>.
             let texture = (*direct)
                 .then(|| {
@@ -1315,7 +1369,7 @@ where
         let mut new_framebuffer = None;
         let frame = match &mut framebuffer.0 {
             MultiFramebufferInternal::Render(framebuffer) => {
-                // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+                // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
                 let framebuffer = unsafe {
                     std::mem::transmute::<
                         &mut <<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'buffer>,
@@ -1376,6 +1430,7 @@ where
             dst_transform,
             size,
             damage: Vec::new(),
+            sampled_dma_textures: Vec::new(),
             span,
         })
     }
@@ -1399,12 +1454,13 @@ where
 
     #[profiling::function]
     fn invalidate_caches(&mut self) -> Result<(), Self::Error> {
+        LAYOUT_CACHE.with_borrow_mut(Vec::clear);
         let mut result = Ok(());
         for device in self.render_devices() {
             result = result.and(invalidate_device_caches(device).map_err(Error::Render));
         }
         if let Some(target) = self.target.as_mut() {
-            *target.cached_buffer = None;
+            target.cached_buffer.entries.clear();
             result = result.and(invalidate_device_caches(&mut *target.device).map_err(Error::Target));
         }
         result
@@ -1435,6 +1491,190 @@ fn cleanup_device_texture_cache<D: ApiDevice>(
         .renderer_mut()
         .cleanup_texture_cache()
         .inspect_err(|err| warn!("Error cleaning up texture cache of {}: {}", node, err))
+}
+
+// Bound negotiation work and metadata independently from retained GPU buffers.
+const MAX_LAYOUT_ATTEMPTS: usize = 16;
+const MAX_LAYOUT_CACHE: usize = 32;
+const MAX_REJECTED_MODIFIERS: usize = 64;
+const DMA_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LayoutKey {
+    source: ErasedContextId,
+    target: ErasedContextId,
+    size: Size<i32, BufferCoords>,
+    format: Fourcc,
+}
+
+// Keep layouts for several outputs sharing the same GPU pair. Metadata keys
+// include context identity so hot-unplug/recreation cannot reuse old buffers.
+const MAX_SHARED_BUFFERS: usize = 4;
+const MAX_SHARED_BUFFER_BYTES: usize = 256 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct SharedBufferCache {
+    // cross_renderer owns its source in another GpuManager.
+    foreign_source: bool,
+    entries: Vec<(LayoutKey, Option<(bool, Dmabuf, Instant)>)>,
+}
+
+fn retain_live_buffer_pairs<N: std::hash::Hash + Eq>(
+    cache: &mut HashMap<(N, N), SharedBufferCache>,
+    nodes: &[N],
+) {
+    cache.retain(|(source, target), buffers| {
+        nodes.contains(target) && (buffers.foreign_source || nodes.contains(source))
+    });
+}
+
+impl SharedBufferCache {
+    fn select(&mut self, key: LayoutKey) {
+        self.entries
+            .retain(|(cached, _)| cached.source == key.source && cached.target == key.target);
+        if let Some(index) = self.entries.iter().position(|(cached, _)| *cached == key) {
+            let entry = self.entries.remove(index);
+            self.entries.push(entry);
+            return;
+        }
+        let bytes = |key: &LayoutKey| -> usize {
+            usize::try_from(key.size.w)
+                .ok()
+                .and_then(|width| {
+                    width
+                        .checked_mul(usize::try_from(key.size.h).ok()?)?
+                        .checked_mul(get_bpp(key.format).unwrap_or(64).div_ceil(8))
+                })
+                .unwrap_or(usize::MAX)
+        };
+        let needed = bytes(&key);
+        while !self.entries.is_empty()
+            && (self.entries.len() >= MAX_SHARED_BUFFERS
+                || self
+                    .entries
+                    .iter()
+                    .fold(needed, |sum, (key, _)| sum.saturating_add(bytes(key)))
+                    > MAX_SHARED_BUFFER_BYTES)
+        {
+            self.entries.remove(0);
+        }
+        // A single requested buffer may exceed the cache budget; retaining no
+        // other entries avoids multiplying its unavoidable allocation cost.
+        self.entries.push((key, None));
+    }
+
+    fn current(&self) -> &Option<(bool, Dmabuf, Instant)> {
+        &self.entries.last().expect("select must precede buffer access").1
+    }
+
+    fn current_mut(&mut self) -> &mut Option<(bool, Dmabuf, Instant)> {
+        &mut self
+            .entries
+            .last_mut()
+            .expect("select must precede buffer access")
+            .1
+    }
+}
+
+#[derive(Default)]
+struct LayoutResult {
+    preferred: Option<Modifier>,
+    rejected: Vec<Modifier>,
+    // Resume the bounded search by modifier identity, without retaining an
+    // unbounded copy of the capability list between calls.
+    next_modifier: Option<Modifier>,
+}
+
+thread_local! {
+    // Context identity prevents a removed/recreated GPU from inheriting decisions.
+    static LAYOUT_CACHE: RefCell<Vec<(LayoutKey, LayoutResult)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn try_layouts<V, E>(
+    key: LayoutKey,
+    modifiers: &[Modifier],
+    mut attempt: impl FnMut(Modifier) -> Result<V, (E, bool)>,
+) -> Result<V, Option<E>> {
+    let mut previous = LAYOUT_CACHE.with_borrow_mut(|cache| {
+        cache
+            .iter()
+            .position(|(cached, _)| *cached == key)
+            .map(|index| cache.remove(index).1)
+            .unwrap_or_default()
+    });
+    let mut available = Vec::new();
+    for modifier in modifiers {
+        if *modifier != Modifier::Invalid && !available.contains(modifier) {
+            available.push(*modifier);
+        }
+    }
+    previous.preferred = previous
+        .preferred
+        .filter(|modifier| available.contains(modifier) && !previous.rejected.contains(modifier));
+    // Capability enumeration may reorder the same set on every call. A stable
+    // ring order ensures that advancing the cursor cannot starve its tail even
+    // then. Start the first search at the allocator's first advertised candidate.
+    let resume = previous.next_modifier.or_else(|| available.first().copied());
+    available.sort_unstable_by_key(|modifier| u64::from(*modifier));
+    let start = resume
+        .and_then(|modifier| {
+            available
+                .iter()
+                .position(|candidate| u64::from(*candidate) >= u64::from(modifier))
+        })
+        // If the saved candidate disappears, use its numeric successor, wrapping
+        // when it was beyond the remaining set; do not restart at an array index.
+        .unwrap_or(0);
+    let mut ordered = Vec::with_capacity(MAX_LAYOUT_ATTEMPTS);
+    if let Some(preferred) = previous.preferred {
+        // A successful cached layout does not disturb the search cursor. If it
+        // fails, use the remaining budget to continue through other candidates.
+        ordered.push((preferred, None));
+    }
+    for offset in 0..available.len() {
+        let index = (start + offset) % available.len();
+        let modifier = available[index];
+        if Some(modifier) != previous.preferred && !previous.rejected.contains(&modifier) {
+            ordered.push((modifier, Some((index + 1) % available.len())));
+            if ordered.len() == MAX_LAYOUT_ATTEMPTS {
+                break;
+            }
+        }
+    }
+    let mut result = Err(None);
+    for (modifier, next_index) in ordered {
+        if let Some(next_index) = next_index {
+            previous.next_modifier = Some(available[next_index]);
+        }
+        match attempt(modifier) {
+            Ok(value) => {
+                previous.preferred = Some(modifier);
+                result = Ok(value);
+                break;
+            }
+            Err((error, deterministic)) => {
+                if previous.preferred == Some(modifier) {
+                    previous.preferred = None;
+                }
+                // Generic allocation/import errors may be OOM or a lost device:
+                // only demonstrable layout mismatches are negative-cached.
+                if deterministic && !previous.rejected.contains(&modifier) {
+                    if previous.rejected.len() == MAX_REJECTED_MODIFIERS {
+                        previous.rejected.remove(0);
+                    }
+                    previous.rejected.push(modifier);
+                }
+                result = Err(Some(error));
+            }
+        }
+    }
+    LAYOUT_CACHE.with_borrow_mut(|cache| {
+        if cache.len() >= MAX_LAYOUT_CACHE {
+            cache.remove(0);
+        }
+        cache.push((key, previous));
+    });
+    result
 }
 
 fn create_shared_dma_framebuffer<R, T: GraphicsApi>(
@@ -1479,27 +1719,46 @@ where
         target_modifiers,
     );
 
-    let mut dmabuf = src
-        .allocator()
-        .create_buffer(
-            buffer_size.w as u32,
-            buffer_size.h as u32,
-            target.format,
-            &target_modifiers,
-        )
-        .map_err(Error::AllocatorError)?;
-
-    // verify we can bind on src and import on target
-
-    src.renderer_mut().bind(&mut dmabuf).map_err(Error::Render)?;
-
-    target
-        .device
-        .renderer_mut()
-        .import_dmabuf(&dmabuf, Some(&[Rectangle::from_size(buffer_size)]))
-        .map_err(Error::Target)?;
-
-    Ok(dmabuf)
+    let key = LayoutKey {
+        source: src.renderer().context_id().map::<MultiTexture>().erased(),
+        target: target
+            .device
+            .renderer()
+            .context_id()
+            .map::<MultiTexture>()
+            .erased(),
+        size: buffer_size,
+        format: target.format,
+    };
+    try_layouts(key, &target_modifiers, |modifier| {
+        let mut dmabuf = src
+            .allocator()
+            .create_buffer(
+                buffer_size.w as u32,
+                buffer_size.h as u32,
+                target.format,
+                &[modifier],
+            )
+            .map_err(|err| (Error::AllocatorError(err), false))?;
+        if dmabuf.format()
+            != (Format {
+                code: target.format,
+                modifier,
+            })
+        {
+            return Err((Error::ImportFailed, true));
+        }
+        src.renderer_mut()
+            .bind(&mut dmabuf)
+            .map_err(|err| (Error::Render(err), false))?;
+        target
+            .device
+            .renderer_mut()
+            .import_dmabuf(&dmabuf, Some(&[Rectangle::from_size(buffer_size)]))
+            .map_err(|err| (Error::Target(err), false))?;
+        Ok(dmabuf)
+    })
+    .map_err(|err| err.unwrap_or(Error::ImportFailed))
 }
 
 impl<'frame, 'buffer, R: GraphicsApi, T: GraphicsApi> MultiFrame<'_, '_, 'frame, 'buffer, R, T>
@@ -1550,7 +1809,24 @@ where
     #[profiling::function]
     fn finish_internal(&mut self) -> Result<sync::SyncPoint, Error<R, T>> {
         if let Some(frame) = self.frame.take() {
-            let sync = frame.finish().map_err(Error::Render)?;
+            let render_id = frame.context_id().erased();
+            let sync = match frame.finish() {
+                Ok(sync) => sync,
+                Err(err) => {
+                    // A failed finish gives no completion fence. Do not reuse these
+                    // shadows for subsequent copies while earlier reads may be pending.
+                    for (texture, _) in self.sampled_dma_textures.drain(..) {
+                        texture.discard_shadow(&render_id);
+                    }
+                    return Err(Error::Render(err));
+                }
+            };
+
+            // A surface's DMA shadow is reused across client buffers. The source GPU
+            // must wait for this consumer read before copying the next buffer into it.
+            for (texture, buffer) in self.sampled_dma_textures.drain(..) {
+                texture.record_shadow_read_sync(&render_id, &buffer, &sync);
+            }
 
             // now the frame is gone, lets use our unholy ptr till the end of this call:
             // SAFETY:
@@ -1770,11 +2046,16 @@ enum GpuSingleTexture {
         texture: Box<dyn Any + 'static>,
         dmabuf: Dmabuf,
         sync: Option<SyncPoint>,
+        spare: Option<DmaShadowSlot>,
+        source: ErasedContextId,
     },
     Mem {
         external_shadow: Option<(Dmabuf, Box<dyn Any + 'static>)>,
         texture: Option<Box<dyn Any + 'static>>,
         mappings: Option<(DrmNode, DamageAnyTextureMappings)>,
+        dma_retry: Instant,
+        staging: Option<MemoryStaging>,
+        source: Option<ErasedContextId>,
     },
 }
 
@@ -1874,18 +2155,51 @@ impl MultiTexture {
             .cloned()
     }
 
-    fn needs_synchronization<A: GraphicsApi + 'static>(
-        &self,
-        render_id: &ContextId<<<A::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>,
-    ) -> Option<SyncPoint> {
+    fn needs_synchronization(&self, render_id: &ErasedContextId) -> Option<SyncPoint> {
         let mut tex = self.0.lock().unwrap();
-        tex.textures
-            .get_mut(&render_id.erased())
-            .and_then(|texture| match texture {
-                GpuSingleTexture::Direct(_) => None,
-                GpuSingleTexture::Dma { sync, .. } => sync.take(),
-                GpuSingleTexture::Mem { .. } => None,
-            })
+        tex.textures.get_mut(render_id).and_then(|texture| match texture {
+            GpuSingleTexture::Direct(_) => None,
+            GpuSingleTexture::Dma { sync, .. } => sync.take(),
+            GpuSingleTexture::Mem { .. } => None,
+        })
+    }
+
+    fn shadow_buffer(&self, render_id: &ErasedContextId) -> Option<Dmabuf> {
+        match self.0.lock().unwrap().textures.get(render_id) {
+            Some(GpuSingleTexture::Dma { dmabuf, .. }) => Some(dmabuf.clone()),
+            _ => None,
+        }
+    }
+
+    fn record_shadow_read_sync(&self, render_id: &ErasedContextId, buffer: &Dmabuf, read_sync: &SyncPoint) {
+        if let Some(GpuSingleTexture::Dma {
+            dmabuf, sync, spare, ..
+        }) = self.0.lock().unwrap().textures.get_mut(render_id)
+        {
+            // Track the exact slot sampled, including if a local renderer rotated
+            // the current slot before this frame's submission completed.
+            if dmabuf == buffer {
+                *sync = Some(read_sync.clone());
+            } else if let Some((spare_buffer, _, spare_sync)) = spare {
+                if spare_buffer == buffer {
+                    *spare_sync = Some(read_sync.clone());
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn record_read_sync(&self, render_id: &ErasedContextId, read_sync: &SyncPoint) {
+        if let Some(buffer) = self.shadow_buffer(render_id) {
+            self.record_shadow_read_sync(render_id, &buffer, read_sync);
+        }
+    }
+
+    fn discard_shadow(&self, render_id: &ErasedContextId) {
+        let mut inner = self.0.lock().unwrap();
+        if matches!(inner.textures.get(render_id), Some(GpuSingleTexture::Dma { .. })) {
+            inner.textures.remove(render_id);
+        }
     }
 
     fn reimport<A: GraphicsApi + 'static>(
@@ -1954,7 +2268,7 @@ impl MultiTexture {
         let tex = &mut *tex_ref;
 
         let render_id = render_id.erased();
-        let (old_texture, old_mapping, external_shadow) = tex
+        let (old_texture, old_mapping, external_shadow, dma_retry, staging, source_context) = tex
             .textures
             .remove(&render_id)
             .map(|single| match single {
@@ -1962,10 +2276,13 @@ impl MultiTexture {
                     texture,
                     mappings,
                     external_shadow,
-                } => (texture, mappings, external_shadow),
-                _ => (None, None, None),
+                    dma_retry,
+                    staging,
+                    source,
+                } => (texture, mappings, external_shadow, dma_retry, staging, source),
+                _ => (None, None, None, Instant::now(), None, None),
             })
-            .unwrap_or((None, None, None));
+            .unwrap_or((None, None, None, Instant::now(), None, None));
         let old_texture = old_texture.filter(|tex| {
             <dyn Any>::downcast_ref::<<<R::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>(tex)
                 .map(|tex| tex.size())
@@ -2005,6 +2322,9 @@ impl MultiTexture {
                 mappings: Some((source, mappings)),
                 texture: old_texture,
                 external_shadow,
+                dma_retry,
+                staging,
+                source: source_context,
             },
         );
     }
@@ -2086,11 +2406,20 @@ where
         alpha: f32,
     ) -> Result<(), Error<R, T>> {
         let render_id = self.frame.as_mut().unwrap().context_id();
-        let sync = texture.needs_synchronization::<R>(&render_id);
+        if let Some(buffer) = texture.shadow_buffer(&render_id.erased()) {
+            if !self
+                .sampled_dma_textures
+                .iter()
+                .any(|(_, other)| *other == buffer)
+            {
+                self.sampled_dma_textures.push((texture.clone(), buffer));
+            }
+        }
+        let sync = texture.needs_synchronization(&render_id.erased());
         if let Some(sync) = sync {
             if let Err(err) = self.frame.as_mut().unwrap().wait(&sync) {
                 trace!(?err, "Failed to import sync point, blocking");
-                let _ = sync.wait();
+                wait_for_sync(&sync);
             }
         }
         texture
@@ -2370,24 +2699,23 @@ where
         }
         None => {
             // try them all
-            let node = if let Some(imported) = render
-                .can_do_cross_device_imports()
-                .then(|| {
-                    render
-                        .renderer_mut()
-                        .import_dmabuf(dmabuf, damage)
-                        .inspect_err(|err| {
-                            debug!(?err, "failed to import dmabuf on render node {0}", render.node())
-                        })
-                        .ok()
-                })
-                .flatten()
+            let node = if let Some(imported) = (render.can_do_cross_device_imports()
+                && render.renderer().has_dmabuf_format(dmabuf.format()))
+            .then(|| {
+                render
+                    .renderer_mut()
+                    .import_dmabuf(dmabuf, damage)
+                    .inspect_err(|err| {
+                        debug!(?err, "failed to import dmabuf on render node {0}", render.node())
+                    })
+                    .ok()
+            })
+            .flatten()
             {
                 texture.insert_texture::<R>(&render.renderer().context_id(), imported);
                 *render.node()
             } else if let Some(imported) = target.as_mut().and_then(|target| {
-                target
-                    .can_do_cross_device_imports()
+                (target.can_do_cross_device_imports() && target.renderer().has_dmabuf_format(dmabuf.format()))
                     .then(|| {
                         target
                             .renderer_mut()
@@ -2403,8 +2731,7 @@ where
                 texture.insert_texture::<T>(&target.renderer().context_id(), imported);
                 *target.node()
             } else if let Some((other, imported)) = others.find_map(|other| {
-                other
-                    .can_do_cross_device_imports()
+                (other.can_do_cross_device_imports() && other.renderer().has_dmabuf_format(dmabuf.format()))
                     .then(|| {
                         other
                             .renderer_mut()
@@ -2429,10 +2756,44 @@ where
     }
 }
 
+fn wait_for_sync(sync: &SyncPoint) {
+    // A failed GPU-side wait must not turn an interrupted CPU wait into permission
+    // to sample unfinished writes or overwrite a shadow still in use by another GPU.
+    while sync.wait().is_err() {}
+}
+
+// Only full updates rotate slots: a partial update stays in the current slot,
+// which already contains all preceding damage. A stale spare is never sampled.
+type DmaShadowSlot = (Dmabuf, Box<dyn Any + 'static>, Option<SyncPoint>);
+const MAX_SHADOW_POOL_BYTES: usize = 128 * 1024 * 1024;
+
+fn can_rotate_shadow(
+    size: Size<i32, BufferCoords>,
+    format: Fourcc,
+    damage: Option<&[Rectangle<i32, BufferCoords>]>,
+) -> bool {
+    let full = Rectangle::from_size(size);
+    let full_update = damage.is_none_or(|damage| damage.iter().any(|region| region.contains_rect(full)));
+    full_update
+        && get_bpp(format)
+            .and_then(|bits| {
+                usize::try_from(size.w)
+                    .ok()?
+                    .checked_mul(usize::try_from(size.h).ok()?)?
+                    .checked_mul(bits.div_ceil(8))?
+                    .checked_mul(2)
+            })
+            .is_some_and(|bytes| bytes <= MAX_SHADOW_POOL_BYTES)
+}
+
+fn shadow_source_is_opaque(format: Option<Fourcc>) -> bool {
+    format.is_some_and(|format| get_bpp(format).is_some() && !has_alpha(format))
+}
+
 fn dma_shadow_copy<S, T>(
     src_texture: &<<S::Device as ApiDevice>::Renderer as RendererSuper>::TextureId,
     damage: Option<&[Rectangle<i32, BufferCoords>]>,
-    slot: &mut Option<(Dmabuf, Box<dyn Any + 'static>, Option<SyncPoint>)>,
+    slot: &mut Option<DmaShadowSlot>,
     src: &mut S::Device,
     mut target: Option<&mut T::Device>,
     transfer_format: Option<Fourcc>,
@@ -2480,19 +2841,18 @@ where
                 if candidates.iter().any(|f| f.code == format) {
                     format
                 } else {
-                    let bpp = get_bpp(format).unwrap_or(8);
-                    if let Some(f) = candidates
+                    // Do not silently reduce HDR precision or discard alpha while
+                    // negotiating another channel order.
+                    candidates
                         .iter()
-                        .find(|f| get_bpp(f.code).is_some_and(|val| val == bpp))
-                    {
-                        f.code
-                    } else {
-                        candidates
-                            .iter()
-                            .find(|f| get_bpp(f.code).is_some_and(|val| val == 8))
-                            .map(|f| f.code)
-                            .ok_or(Error::ImportFailed)?
-                    }
+                        .find(|f| {
+                            get_bpp(format).is_some()
+                                && get_bpp(f.code) == get_bpp(format)
+                                && get_depth(f.code) == get_depth(format)
+                                && has_alpha(f.code) == has_alpha(format)
+                        })
+                        .map(|f| f.code)
+                        .ok_or(Error::ImportFailed)?
                 }
             }
         };
@@ -2507,30 +2867,55 @@ where
             return Err(Error::ImportFailed);
         }
 
-        let shadow_buffer = src
-            .allocator()
-            .create_buffer(
-                src_texture.width(),
-                src_texture.height(),
-                transfer_format,
-                &modifiers,
-            )
-            .map_err(Error::AllocatorError)?;
-
-        let target_texture = if let Some(target) = target.as_mut() {
-            Box::<<<T::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>::new(
-                target
-                    .renderer_mut()
-                    .import_dmabuf(&shadow_buffer, None)
-                    .map_err(Error::Target)?,
-            ) as Box<dyn Any + 'static>
-        } else {
-            Box::<<<S::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>::new(
-                src.renderer_mut()
-                    .import_dmabuf(&shadow_buffer, None)
-                    .map_err(Error::Render)?,
-            ) as Box<dyn Any + 'static>
+        let key = LayoutKey {
+            source: src.renderer().context_id().erased(),
+            target: target
+                .as_ref()
+                .map(|target| target.renderer().context_id().erased())
+                .unwrap_or_else(|| src.renderer().context_id().erased()),
+            size: src_texture.size(),
+            format: transfer_format,
         };
+        let (shadow_buffer, target_texture) = try_layouts(key, &modifiers, |modifier| {
+            let mut shadow_buffer = src
+                .allocator()
+                .create_buffer(
+                    src_texture.width(),
+                    src_texture.height(),
+                    transfer_format,
+                    &[modifier],
+                )
+                .map_err(|err| (Error::AllocatorError(err), false))?;
+            // An implicit allocator fallback is not the layout we negotiated.
+            if shadow_buffer.format()
+                != (Format {
+                    code: transfer_format,
+                    modifier,
+                })
+            {
+                return Err((Error::ImportFailed, true));
+            }
+            // Validate both sides before caching this candidate as successful.
+            src.renderer_mut()
+                .bind(&mut shadow_buffer)
+                .map_err(|err| (Error::Render(err), false))?;
+            let target_texture = if let Some(target) = target.as_mut() {
+                Box::new(
+                    target
+                        .renderer_mut()
+                        .import_dmabuf(&shadow_buffer, None)
+                        .map_err(|err| (Error::Target(err), false))?,
+                ) as Box<dyn Any>
+            } else {
+                Box::new(
+                    src.renderer_mut()
+                        .import_dmabuf(&shadow_buffer, None)
+                        .map_err(|err| (Error::Render(err), false))?,
+                ) as Box<dyn Any>
+            };
+            Ok((shadow_buffer, target_texture))
+        })
+        .map_err(|err| err.unwrap_or(Error::ImportFailed))?;
         (slot.insert((shadow_buffer, target_texture, None)), true)
     };
 
@@ -2538,7 +2923,7 @@ where
     if let Some(sync) = existing_sync_point.take() {
         if let Err(err) = src_renderer.wait(&sync) {
             debug!(?err, "Unable to wait for existing sync_point, blocking..");
-            let _ = sync.wait();
+            wait_for_sync(&sync);
         }
     }
     let mut framebuffer = src_renderer.bind(shadow_buffer).map_err(Error::Render)?;
@@ -2556,9 +2941,13 @@ where
     .filter(|_| !is_new_buffer)
     .unwrap_or(&damage_slice);
 
-    frame
-        .clear(Color32F::TRANSPARENT, damage)
-        .map_err(Error::Render)?;
+    // The draw uses alpha=1 and covers every damaged pixel. Only an explicitly
+    // known opaque format can overwrite without blending destination contents.
+    if !shadow_source_is_opaque(src_texture.format()) {
+        frame
+            .clear(Color32F::TRANSPARENT, damage)
+            .map_err(Error::Render)?;
+    }
     frame
         .render_texture_from_to(
             src_texture,
@@ -2584,7 +2973,72 @@ type BoxedTextureMappingAndDamage<S> = (
 type MemTexture<S, T> = (
     Option<Vec<BoxedTextureMappingAndDamage<S>>>,
     Option<Box<<<<T as GraphicsApi>::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>>,
+    Option<MemoryStaging>,
 );
+
+/// Full-image CPU storage required by `ImportMem::update_memory`. Exported
+/// regions are tightly packed; uploading them directly with non-zero x/y would
+/// read beyond the mapping in GLES and fail Vulkan's full-image size check.
+#[derive(Debug)]
+struct MemoryStaging {
+    size: Size<i32, BufferCoords>,
+    format: Fourcc,
+    pixel_bytes: usize,
+    data: Vec<u8>,
+}
+
+impl MemoryStaging {
+    fn new(size: Size<i32, BufferCoords>, format: Fourcc) -> Option<Self> {
+        let bits = get_bpp(format)?;
+        if size.w <= 0 || size.h <= 0 || bits == 0 || bits % 8 != 0 {
+            return None;
+        }
+        let pixel_bytes = bits / 8;
+        let len = (size.w as usize)
+            .checked_mul(size.h as usize)?
+            .checked_mul(pixel_bytes)?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(len).ok()?;
+        data.resize(len, 0);
+        Some(Self {
+            size,
+            format,
+            pixel_bytes,
+            data,
+        })
+    }
+
+    fn patch(&mut self, region: Rectangle<i32, BufferCoords>, packed: &[u8]) -> bool {
+        if region.loc.x < 0
+            || region.loc.y < 0
+            || region.size.w <= 0
+            || region.size.h <= 0
+            || region
+                .loc
+                .x
+                .checked_add(region.size.w)
+                .is_none_or(|right| right > self.size.w)
+            || region
+                .loc
+                .y
+                .checked_add(region.size.h)
+                .is_none_or(|bottom| bottom > self.size.h)
+        {
+            return false;
+        }
+        let row_bytes = region.size.w as usize * self.pixel_bytes;
+        if packed.len() < row_bytes * region.size.h as usize {
+            return false;
+        }
+        let stride = self.size.w as usize * self.pixel_bytes;
+        for row in 0..region.size.h as usize {
+            let start = (region.loc.y as usize + row) * stride + region.loc.x as usize * self.pixel_bytes;
+            self.data[start..start + row_bytes]
+                .copy_from_slice(&packed[row * row_bytes..(row + 1) * row_bytes]);
+        }
+        true
+    }
+}
 
 fn mem_copy<S, T>(
     src_texture: &<<S::Device as ApiDevice>::Renderer as RendererSuper>::TextureId,
@@ -2626,95 +3080,115 @@ where
             })
     });
 
-    if slot.is_some() {
-        let (mapping, texture) = slot.as_mut().unwrap();
-        let mappings = match mapping.take() {
-            Some(mut mappings) => {
-                mappings.retain(|(mapping, _)| TextureMapping::format(&**mapping) == format);
-
-                let damage_slice = [texture_rect];
-                let new_damage = damage
-                    .as_deref()
-                    .unwrap_or(&damage_slice)
-                    .iter()
-                    .filter(|rect| !mappings.iter().any(|(_, region)| region.contains_rect(**rect)))
-                    .copied()
-                    .collect::<Vec<_>>();
-
-                if texture.is_none()
-                    && (mappings.len() != 1
-                        || <dyn TextureMapping>::size(&*mappings[0].0) != texture_rect.size
-                        || !new_damage.is_empty())
-                {
-                    let mapping = src
-                        .renderer_mut()
-                        .copy_texture(src_texture, texture_rect, format)
-                        .map_err(Error::Render)?;
-                    trace!("Creating mapping for: {:?}", damage);
-                    mappings = vec![(Box::new(mapping), texture_rect)];
-                } else {
-                    mappings.extend(
-                        new_damage
-                            .into_iter()
-                            .map(|damage| {
-                                let mapping = src
-                                    .renderer_mut()
-                                    .copy_texture(src_texture, damage, format)
-                                    .map_err(Error::Render)?;
-                                trace!("Creating mapping for: {:?}", damage);
-                                Ok((Box::new(mapping), damage))
-                            })
-                            .collect::<Result<Vec<_>, Error<S, T>>>()?,
-                    );
-                }
-
-                mappings
+    let (pending_mappings, texture, staging) = slot.get_or_insert_with(|| (None, None, None));
+    if texture
+        .as_ref()
+        .is_some_and(|texture| texture.size() != texture_rect.size || texture.format() != Some(format))
+    {
+        *texture = None;
+        *staging = None;
+    }
+    // Continuously changing full-frame content should retain the direct mapping
+    // upload path, without an additional full-image memcpy or persistent staging.
+    // A later partial update seeds staging with one complete readback.
+    if damage
+        .as_ref()
+        .is_none_or(|damage| damage.iter().any(|region| region.contains_rect(texture_rect)))
+    {
+        let mapping = match pending_mappings.take() {
+            Some(mut mappings)
+                if mappings.len() == 1
+                    && mappings[0].1 == texture_rect
+                    && TextureMapping::format(&*mappings[0].0) == format =>
+            {
+                mappings.remove(0).0
             }
-            None => {
-                let mapping = src
-                    .renderer_mut()
+            _ => Box::new(
+                src.renderer_mut()
                     .copy_texture(src_texture, texture_rect, format)
-                    .map_err(Error::Render)?;
-                trace!("Creating mapping for: {:?}", damage);
-                vec![(Box::new(mapping), texture_rect)]
-            }
+                    .map_err(Error::Render)?,
+            ),
         };
-
-        for (mapping, damage) in mappings {
-            let data = src.renderer_mut().map_texture(&mapping).map_err(Error::Render)?;
-            if let Some(texture) = texture.as_mut() {
-                trace!(
-                    "Updating texture {:?} with mapping at {:?}",
-                    texture.size(),
-                    damage,
-                );
+        let data = src.renderer_mut().map_texture(&mapping).map_err(Error::Render)?;
+        if let Some(texture) = texture.as_ref() {
+            target
+                .renderer_mut()
+                .update_memory(texture, data, texture_rect)
+                .map_err(Error::Target)?;
+        } else {
+            *texture = Some(Box::new(
                 target
                     .renderer_mut()
-                    .update_memory(texture, data, damage)
-                    .map_err(Error::Target)?;
-            } else {
-                trace!("Importing mapping as full buffer {:?}", mapping.size());
-                let target_texture = target
-                    .renderer_mut()
                     .import_memory(data, format, texture_rect.size, false)
-                    .map_err(Error::Target)?;
-                *texture = Some(Box::new(target_texture));
-            }
+                    .map_err(Error::Target)?,
+            ));
         }
+        *staging = None;
+        return Ok(());
+    }
+    if texture.is_some()
+        && damage.as_ref().is_some_and(Vec::is_empty)
+        && pending_mappings.as_ref().is_none_or(Vec::is_empty)
+    {
+        return Ok(());
+    }
+    let initialized = texture.is_some()
+        && staging
+            .as_ref()
+            .is_some_and(|staging| staging.size == texture_rect.size && staging.format == format);
+    let mut mappings = pending_mappings.take().unwrap_or_default();
+    mappings.retain(|(mapping, region)| {
+        TextureMapping::format(&**mapping) == format
+            && mapping.size() == region.size
+            && texture_rect.contains_rect(*region)
+    });
+
+    let mut regions = if initialized {
+        damage.unwrap_or_else(|| vec![texture_rect])
     } else {
+        *staging = Some(MemoryStaging::new(texture_rect.size, format).ok_or(Error::ImportFailed)?);
+        vec![texture_rect]
+    };
+    // Bound readback/submission overhead for fragmented damage. This also avoids
+    // retaining arbitrarily many early mappings between surface commits.
+    if regions.len() + mappings.len() > MAX_CPU_COPIES {
+        regions = vec![texture_rect];
+        mappings.clear();
+    }
+    for region in regions {
+        if mappings.iter().any(|(_, mapped)| mapped.contains_rect(region)) {
+            continue;
+        }
         let mapping = src
             .renderer_mut()
-            .copy_texture(src_texture, texture_rect, format)
+            .copy_texture(src_texture, region, format)
             .map_err(Error::Render)?;
-        trace!("Importing mapping as full buffer {:?}", mapping.size());
-        let data = src.renderer_mut().map_texture(&mapping).map_err(Error::Render)?;
+        trace!(?region, "Reading CPU copy damage");
+        mappings.push((Box::new(mapping), region));
+    }
 
-        let target_texture = target
-            .renderer_mut()
-            .import_memory(data, format, texture_rect.size, false)
-            .map_err(Error::Target)?;
-        *slot = Some((None, Some(Box::new(target_texture))));
-    };
+    let staging = staging.as_mut().expect("initialized above");
+    for (mapping, region) in &mappings {
+        let data = src.renderer_mut().map_texture(mapping).map_err(Error::Render)?;
+        if !staging.patch(*region, data) {
+            return Err(Error::ImportFailed);
+        }
+    }
+    if let Some(texture) = texture.as_ref() {
+        for (_, region) in mappings {
+            target
+                .renderer_mut()
+                .update_memory(texture, &staging.data, region)
+                .map_err(Error::Target)?;
+        }
+    } else {
+        *texture = Some(Box::new(
+            target
+                .renderer_mut()
+                .import_memory(&staging.data, format, texture_rect.size, false)
+                .map_err(Error::Target)?,
+        ));
+    }
 
     Ok(())
 }
@@ -2745,23 +3219,47 @@ where
         *target_texture = None;
     }
 
+    if matches!(target_texture, Some(GpuSingleTexture::Dma { source, .. })
+        if *source != src.renderer().context_id().erased())
+        || matches!(target_texture, Some(GpuSingleTexture::Mem { source: Some(source), .. })
+            if *source != src.renderer().context_id().erased())
+    {
+        *target_texture = None;
+    }
+
     match target_texture.take() {
         Some(GpuSingleTexture::Direct(_)) => unreachable!(),
         Some(GpuSingleTexture::Mem {
             mut external_shadow,
             texture,
             mappings,
+            mut dma_retry,
+            staging,
+            ..
         }) => {
+            if dma_retry.elapsed() >= DMA_RETRY_INTERVAL {
+                dma_retry = Instant::now();
+                let mut slot = None;
+                if dma_shadow_copy::<S, T>(src_texture, None, &mut slot, src, Some(target), None).is_ok() {
+                    *target_texture = slot.map(|(dmabuf, texture, sync)| GpuSingleTexture::Dma {
+                        texture,
+                        dmabuf,
+                        sync,
+                        spare: None,
+                        source: src.renderer().context_id().erased(),
+                    });
+                    return Ok(());
+                }
+            }
             if let Some((dmabuf, texture)) = external_shadow.take() {
                 let mut slot = Some((dmabuf, texture, None));
                 dma_shadow_copy::<S, S>(src_texture, damage, &mut slot, src, None, None)
                     .map_err(Error::generalize::<T>)?;
                 external_shadow = slot.map(|(dmabuf, texture, sync_point)| {
                     if let Some(sync) = sync_point {
-                        // ignore interrupt errors
-                        src.renderer_mut().wait(&sync).unwrap_or_else(|_| {
-                            let _ = sync.wait();
-                        });
+                        src.renderer_mut()
+                            .wait(&sync)
+                            .unwrap_or_else(|_| wait_for_sync(&sync));
                     }
                     (dmabuf, texture)
                 });
@@ -2771,7 +3269,8 @@ where
                 mappings.map(|(_, mappings)| mappings.into_iter().map(|(damage, mapping)|
                     (mapping.downcast::<<<S::Device as ApiDevice>::Renderer as ExportMem>::TextureMapping>().unwrap(), damage)
                 ).collect::<Vec<_>>()),
-                texture.map(|texture| texture.downcast::<<<T::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>().unwrap())
+                texture.map(|texture| texture.downcast::<<<T::Device as ApiDevice>::Renderer as RendererSuper>::TextureId>().unwrap()),
+                staging,
             ));
 
             let src_texture = external_shadow
@@ -2783,8 +3282,11 @@ where
                 })
                 .unwrap_or(src_texture);
             let res = mem_copy::<S, T>(src_texture, damage, &mut slot, src, target);
-            *target_texture = slot.map(|(mappings, texture)| GpuSingleTexture::Mem {
+            *target_texture = slot.map(|(mappings, texture, staging)| GpuSingleTexture::Mem {
                 external_shadow,
+                dma_retry,
+                staging,
+                source: Some(src.renderer().context_id().erased()),
                 texture: texture.map(|texture| texture as Box<dyn Any + 'static>),
                 mappings: mappings.map(|mappings| {
                     (
@@ -2802,13 +3304,43 @@ where
             texture,
             dmabuf,
             sync,
+            mut spare,
+            source,
         }) => {
+            let rotate = can_rotate_shadow(src_texture.size(), dmabuf.format().code, damage);
             let mut slot = Some((dmabuf, texture, sync));
+            if rotate {
+                if spare.is_some() {
+                    std::mem::swap(&mut slot, &mut spare);
+                } else {
+                    // Failure to allocate a second slot is recoverable. Keep the
+                    // original slot and its consumer dependency, then copy there.
+                    let mut second = None;
+                    if dma_shadow_copy::<S, T>(src_texture, None, &mut second, src, Some(target), None)
+                        .is_ok()
+                    {
+                        spare = slot;
+                        slot = second;
+                        *target_texture = slot.map(|(dmabuf, texture, sync)| GpuSingleTexture::Dma {
+                            texture,
+                            dmabuf,
+                            sync,
+                            spare,
+                            source,
+                        });
+                        return Ok(());
+                    }
+                }
+            }
             let res = dma_shadow_copy::<S, T>(src_texture, damage, &mut slot, src, Some(target), None);
+            // The caller drops the entire pool on failure, including any slot
+            // whose last write did not yield a completion fence.
             *target_texture = slot.map(|(dmabuf, texture, sync)| GpuSingleTexture::Dma {
                 texture,
                 dmabuf,
                 sync,
+                spare,
+                source,
             });
             res
         }
@@ -2820,6 +3352,8 @@ where
                         texture: texture as Box<dyn Any + 'static>,
                         dmabuf,
                         sync,
+                        spare: None,
+                        source: src.renderer().context_id().erased(),
                     });
                     Ok(())
                 }
@@ -2833,10 +3367,9 @@ where
                             .map_err(Error::generalize::<T>)?;
                         external_shadow = slot.map(|(dmabuf, texture, sync_point)| {
                             if let Some(sync) = sync_point {
-                                // ignore interrupt errors
-                                src.renderer_mut().wait(&sync).unwrap_or_else(|_| {
-                                    let _ = sync.wait();
-                                });
+                                src.renderer_mut()
+                                    .wait(&sync)
+                                    .unwrap_or_else(|_| wait_for_sync(&sync));
                             }
                             (dmabuf, texture as Box<dyn Any + 'static>)
                         });
@@ -2867,10 +3400,9 @@ where
                             .map_err(Error::generalize::<T>)?;
                             external_shadow = dma_slot.map(|(dmabuf, texture, sync_point)| {
                                 if let Some(sync) = sync_point {
-                                    // ignore interrupt errors
-                                    src.renderer_mut().wait(&sync).unwrap_or_else(|_| {
-                                        let _ = sync.wait();
-                                    });
+                                    src.renderer_mut()
+                                        .wait(&sync)
+                                        .unwrap_or_else(|_| wait_for_sync(&sync));
                                 }
                                 (dmabuf, texture as Box<dyn Any + 'static>)
                             });
@@ -2886,7 +3418,7 @@ where
                         }
                     };
 
-                    *target_texture = slot.map(|(mappings, texture)| GpuSingleTexture::Mem {
+                    *target_texture = slot.map(|(mappings, texture, staging)| GpuSingleTexture::Mem {
                         texture: texture.map(|texture| texture as Box<dyn Any + 'static>),
                         mappings: mappings.map(|mappings| {
                             (
@@ -2898,6 +3430,9 @@ where
                             )
                         }),
                         external_shadow,
+                        dma_retry: Instant::now(),
+                        staging,
+                        source: Some(src.renderer().context_id().erased()),
                     });
                     res
                 }
@@ -3092,7 +3627,7 @@ where
                     .map_err(Error::Target)
             }
             MultiFramebufferInternal::Render(fb) => {
-                // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+                // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
                 let fb = unsafe {
                     std::mem::transmute::<
                         &<<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
@@ -3199,7 +3734,7 @@ where
             let MultiFramebufferInternal::Render(to_fb) = &mut to.0 else {
                 unreachable!()
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let to_fb = unsafe {
                 std::mem::transmute::<
                     &mut <<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
@@ -3238,7 +3773,7 @@ where
             let MultiFramebufferInternal::Render(from_fb) = &from.0 else {
                 unreachable!()
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let from_fb = unsafe {
                 std::mem::transmute::<
                     &<<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
@@ -3297,14 +3832,14 @@ where
             let MultiFramebufferInternal::Render(to_fb) = &mut to.0 else {
                 unreachable!()
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let from_fb = unsafe {
                 std::mem::transmute::<
                     &<<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
                     &<<R::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
                 >(from_fb)
             };
-            // SAFETY: We know this is fine, because target can only be `None` (and thus this framebuffer be of variant `Render`), if R == T.
+            // SAFETY: Both single-device Bind and bind_on_render_device construct Render only for R == T.
             let to_fb = unsafe {
                 std::mem::transmute::<
                     &mut <<T::Device as ApiDevice>::Renderer as RendererSuper>::Framebuffer<'_>,
@@ -3547,6 +4082,7 @@ where
             dst_transform,
             size,
             damage: Vec::new(),
+            sampled_dma_textures: Vec::new(),
             span,
         })
     }
@@ -3927,5 +4463,709 @@ where
             .as_mut()
             .blit(from_fb, to_fb, src, dst, filter)
             .map_err(Error::Render)
+    }
+}
+
+#[cfg(all(test, feature = "renderer_gl", feature = "backend_egl"))]
+mod copy_tests;
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::OwnedFd;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::backend::allocator::dmabuf::DmabufFlags;
+    use crate::backend::renderer::sync::{Fence, Interrupted};
+
+    #[test]
+    fn shadow_clear_is_only_elided_for_known_opaque_formats() {
+        assert!(shadow_source_is_opaque(Some(Fourcc::Xrgb8888)));
+        assert!(shadow_source_is_opaque(Some(Fourcc::Xbgr2101010)));
+        assert!(!shadow_source_is_opaque(Some(Fourcc::Argb8888)));
+        assert!(!shadow_source_is_opaque(Some(Fourcc::Abgr2101010)));
+        assert!(!shadow_source_is_opaque(None));
+        // The format helper returns false for alpha on unknown formats; that
+        // alone cannot establish that skipping destination initialization is safe.
+        assert!(!shadow_source_is_opaque(Some(Fourcc::C8)));
+    }
+
+    fn layout_key() -> LayoutKey {
+        LayoutKey {
+            source: ContextId::<MultiTexture>::new().erased(),
+            target: ContextId::<MultiTexture>::new().erased(),
+            size: (3840, 2160).into(),
+            format: Fourcc::Xrgb2101010,
+        }
+    }
+
+    #[test]
+    fn packed_cpu_regions_preserve_full_image_stride_and_untouched_pixels() {
+        for (format, bytes) in [(Fourcc::Abgr8888, 4), (Fourcc::Abgr16161616f, 8)] {
+            let mut staging = MemoryStaging::new((6, 5).into(), format).unwrap();
+            staging.data.fill(7);
+            let first = Rectangle::new((1, 1).into(), (2, 2).into());
+            let second = Rectangle::new((4, 3).into(), (1, 1).into());
+            assert!(staging.patch(first, &vec![11; 4 * bytes]));
+            assert!(staging.patch(second, &vec![19; bytes]));
+            for y in 0..5 {
+                for x in 0..6 {
+                    let expected = if first.contains((x, y)) {
+                        11
+                    } else if second.contains((x, y)) {
+                        19
+                    } else {
+                        7
+                    };
+                    assert_eq!(
+                        &staging.data[((y * 6 + x) as usize * bytes)..((y * 6 + x + 1) as usize * bytes)],
+                        &vec![expected; bytes]
+                    );
+                }
+            }
+            let snapshot = staging.data.clone();
+            assert!(!staging.patch(first, &[0]));
+            assert!(!staging.patch(Rectangle::new((5, 4).into(), (2, 2).into()), &[0; 128]));
+            assert_eq!(staging.data, snapshot);
+            assert!(staging.patch(Rectangle::new((2, 2).into(), (1, 1).into()), &vec![23; bytes]));
+            assert_eq!(&staging.data[(14 * bytes)..(15 * bytes)], &vec![23; bytes]);
+        }
+    }
+
+    #[test]
+    fn hotplug_releases_removed_pairs_but_preserves_live_and_foreign_sources() {
+        let mut cache = HashMap::new();
+        for pair in [(1, 2), (2, 1), (1, 3), (3, 1), (9, 1)] {
+            let mut buffers = SharedBufferCache {
+                foreign_source: pair.0 == 9,
+                ..Default::default()
+            };
+            buffers.select(layout_key());
+            let GpuSingleTexture::Dma { dmabuf, .. } = shadow(SyncPoint::signaled()) else {
+                unreachable!()
+            };
+            *buffers.current_mut() = Some((true, dmabuf, Instant::now()));
+            cache.insert(pair, buffers);
+        }
+        let live = cache[&(1, 2)].current().as_ref().unwrap().1.weak();
+        let removed_source = cache[&(3, 1)].current().as_ref().unwrap().1.weak();
+        let removed_target = cache[&(1, 3)].current().as_ref().unwrap().1.weak();
+        retain_live_buffer_pairs(&mut cache, &[1, 2]);
+        assert_eq!(cache.len(), 3);
+        assert!(!live.is_gone());
+        assert!(removed_source.is_gone());
+        assert!(removed_target.is_gone());
+        assert!(
+            cache.contains_key(&(9, 1)),
+            "foreign source is owned by the other API"
+        );
+        retain_live_buffer_pairs(&mut cache, &[2]);
+        assert!(cache.is_empty());
+        assert!(live.is_gone());
+    }
+
+    #[test]
+    fn intermediate_buffers_reuse_distinct_layouts_and_invalidate_contexts() {
+        let first = layout_key();
+        let second = LayoutKey {
+            size: (2560, 1600).into(),
+            ..first.clone()
+        };
+        let third = LayoutKey {
+            format: Fourcc::Xrgb8888,
+            ..first.clone()
+        };
+        let mut cache = SharedBufferCache::default();
+        cache.select(first.clone());
+        let GpuSingleTexture::Dma { dmabuf, .. } = shadow(SyncPoint::signaled()) else {
+            unreachable!()
+        };
+        let original = dmabuf.clone();
+        *cache.current_mut() = Some((true, dmabuf, Instant::now()));
+        cache.select(second);
+        cache.select(third);
+        assert_eq!(cache.entries.len(), 3);
+        cache.select(first.clone());
+        assert_eq!(cache.current().as_ref().unwrap().1, original);
+        cache.select(LayoutKey {
+            source: ContextId::<MultiTexture>::new().erased(),
+            ..first
+        });
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.current().is_none());
+    }
+
+    #[test]
+    fn intermediate_buffer_cache_evicts_lru_and_bounds_large_layouts() {
+        let first = layout_key();
+        let mut cache = SharedBufferCache::default();
+        for width in 1..=MAX_SHARED_BUFFERS + 1 {
+            cache.select(LayoutKey {
+                size: (width as i32, 10).into(),
+                ..first.clone()
+            });
+        }
+        assert_eq!(cache.entries.len(), MAX_SHARED_BUFFERS);
+        assert_eq!(cache.entries[0].0.size.w, 2);
+        for width in 7000..7004 {
+            cache.select(LayoutKey {
+                size: (width, 4320).into(),
+                format: Fourcc::Abgr16161616f,
+                ..first.clone()
+            });
+        }
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.entries[0].0.size.w, 7003);
+    }
+
+    #[test]
+    fn layout_probe_recovers_from_failure_and_prefers_success() {
+        let key = layout_key();
+        let modifiers = [Modifier::Linear, Modifier::from(1_u64), Modifier::from(2_u64)];
+        let mut attempts = Vec::new();
+        assert_eq!(
+            try_layouts(key.clone(), &modifiers, |modifier| {
+                attempts.push(modifier);
+                if modifier == modifiers[1] {
+                    Ok(42)
+                } else {
+                    Err(((), false))
+                }
+            }),
+            Ok(42)
+        );
+        assert_eq!(attempts, modifiers[..2]);
+        attempts.clear();
+        assert_eq!(
+            try_layouts(key, &modifiers, |modifier| {
+                attempts.push(modifier);
+                Ok::<_, ((), bool)>(42)
+            }),
+            Ok(42)
+        );
+        assert_eq!(attempts, [modifiers[1]]);
+    }
+
+    #[test]
+    fn layout_probe_retries_transient_errors_but_not_layout_mismatches() {
+        let key = layout_key();
+        let modifiers = [Modifier::Linear, Modifier::from(1_u64)];
+        let mut attempts = Vec::new();
+        assert_eq!(
+            try_layouts::<(), _>(key.clone(), &modifiers, |modifier| {
+                Err(("failure", modifier == Modifier::Linear))
+            }),
+            Err(Some("failure"))
+        );
+        assert_eq!(
+            try_layouts(key.clone(), &modifiers, |modifier| {
+                attempts.push(modifier);
+                Ok::<_, ((), bool)>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(attempts, [modifiers[1]]);
+        // A new context does not inherit the negative result.
+        let new_key = LayoutKey {
+            target: ContextId::<MultiTexture>::new().erased(),
+            ..key
+        };
+        attempts.clear();
+        assert_eq!(
+            try_layouts(new_key, &modifiers, |modifier| {
+                attempts.push(modifier);
+                Ok::<_, ((), bool)>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(attempts, [Modifier::Linear]);
+    }
+
+    #[test]
+    fn layout_probe_reaches_the_seventeenth_candidate_on_the_next_round() {
+        let key = layout_key();
+        let modifiers: Vec<_> = (0..32).map(Modifier::from).collect();
+        let mut attempts = Vec::new();
+        for expected in [Err(Some(())), Ok(())] {
+            attempts.clear();
+            assert_eq!(
+                try_layouts(key.clone(), &modifiers, |modifier| {
+                    attempts.push(modifier);
+                    if modifier == modifiers[16] {
+                        Ok(())
+                    } else {
+                        Err(((), false))
+                    }
+                }),
+                expected,
+            );
+            if expected.is_err() {
+                assert_eq!(attempts, modifiers[..16]);
+            } else {
+                assert_eq!(attempts, [modifiers[16]]);
+            }
+        }
+        // Once found, the late candidate has the same fast path as an early one.
+        attempts.clear();
+        assert_eq!(
+            try_layouts(key, &modifiers, |modifier| {
+                attempts.push(modifier);
+                Ok::<_, ((), bool)>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(attempts, [modifiers[16]]);
+    }
+
+    #[test]
+    fn layout_probe_fairly_retries_every_transient_failure() {
+        let key = layout_key();
+        let modifiers: Vec<_> = (0..41).map(Modifier::from).collect();
+        let mut attempts = Vec::new();
+        for round in 0..6 {
+            // Reordering the same capability set must not erase progress either.
+            let mut advertised = modifiers.clone();
+            advertised.rotate_left((round * 7) % modifiers.len());
+            if round % 2 != 0 {
+                advertised.reverse();
+            }
+            let before = attempts.len();
+            assert_eq!(
+                try_layouts::<(), _>(key.clone(), &advertised, |modifier| {
+                    attempts.push(modifier);
+                    Err((std::io::ErrorKind::OutOfMemory, false))
+                }),
+                Err(Some(std::io::ErrorKind::OutOfMemory))
+            );
+            assert_eq!(attempts.len() - before, MAX_LAYOUT_ATTEMPTS);
+        }
+        // More than two complete passes: a failed prefix can neither starve the
+        // tail nor become permanently blacklisted by temporary resource pressure.
+        assert_eq!(&attempts[..modifiers.len() * 2], modifiers.repeat(2));
+        for (index, modifier) in attempts.iter().enumerate() {
+            assert_eq!(*modifier, modifiers[index % modifiers.len()]);
+        }
+    }
+
+    #[test]
+    fn failed_preferred_layout_preserves_progress_and_the_round_budget() {
+        let key = layout_key();
+        let modifiers: Vec<_> = (0..32).map(Modifier::from).collect();
+        let mut attempts = Vec::new();
+        for expected in [Err(Some(())), Ok(())] {
+            assert_eq!(
+                try_layouts(key.clone(), &modifiers, |modifier| {
+                    if modifier == modifiers[27] {
+                        Ok(())
+                    } else {
+                        Err(((), false))
+                    }
+                }),
+                expected
+            );
+        }
+        // A later cached-layout failure should resume at 28, not restart at 0
+        // or reset progress to the preferred layout's position every round.
+        for _ in 0..2 {
+            let before = attempts.len();
+            assert_eq!(
+                try_layouts::<(), _>(key.clone(), &modifiers, |modifier| {
+                    attempts.push(modifier);
+                    Err(((), false))
+                }),
+                Err(Some(()))
+            );
+            assert_eq!(attempts.len() - before, MAX_LAYOUT_ATTEMPTS);
+        }
+        assert_eq!(attempts[0], modifiers[27]);
+        let expected: Vec<_> = modifiers[27..].iter().chain(&modifiers[..27]).copied().collect();
+        assert_eq!(attempts, expected);
+        // Even the now-failed preferred candidate remains retryable next pass.
+        attempts.clear();
+        assert_eq!(
+            try_layouts(key, &modifiers, |modifier| {
+                attempts.push(modifier);
+                Ok::<_, ((), bool)>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(attempts, [modifiers[27]]);
+    }
+
+    #[test]
+    fn layout_progress_survives_reordered_candidates_and_removed_preference() {
+        let key = layout_key();
+        let modifiers: Vec<_> = (0..32).map(Modifier::from).collect();
+        assert!(try_layouts::<(), _>(key.clone(), &modifiers, |_| Err(((), false))).is_err());
+        let mut reordered = modifiers.clone();
+        reordered.reverse();
+        let mut attempts = Vec::new();
+        assert_eq!(
+            try_layouts(key.clone(), &reordered, |modifier| {
+                attempts.push(modifier);
+                Ok::<_, ((), bool)>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(attempts, [modifiers[16]], "the next identity survives reordering");
+        // Remove both a cached success and an unrelated earlier candidate.
+        reordered.retain(|modifier| *modifier != modifiers[16] && *modifier != modifiers[31]);
+        reordered.insert(0, Modifier::from(100));
+        attempts.clear();
+        assert_eq!(
+            try_layouts(key, &reordered, |modifier| {
+                attempts.push(modifier);
+                Ok::<_, ((), bool)>(())
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            attempts,
+            [modifiers[17]],
+            "a removed preference must not reset the cursor"
+        );
+    }
+
+    #[test]
+    fn layout_progress_handles_removed_cursor_new_candidates_and_context_reset() {
+        let key = layout_key();
+        let modifiers: Vec<_> = (0..32).map(Modifier::from).collect();
+        assert!(
+            try_layouts::<(), _>(key.clone(), &modifiers, |modifier| {
+                Err(((), modifiers[..4].contains(&modifier)))
+            })
+            .is_err()
+        );
+        // The next identity (16) disappears, along with an earlier candidate.
+        // Continue at its successor instead of retrying the old prefix.
+        let mut changed: Vec<_> = modifiers
+            .iter()
+            .copied()
+            .filter(|modifier| *modifier != modifiers[5] && *modifier != modifiers[16])
+            .collect();
+        let added = Modifier::from(100);
+        changed.insert(0, added);
+        changed.extend([added, Modifier::Invalid]);
+        let mut attempts = Vec::new();
+        for _ in 0..2 {
+            let before = attempts.len();
+            assert!(
+                try_layouts::<(), _>(key.clone(), &changed, |modifier| {
+                    attempts.push(modifier);
+                    Err(((), false))
+                })
+                .is_err()
+            );
+            let round = &attempts[before..];
+            assert_eq!(round.len(), MAX_LAYOUT_ATTEMPTS);
+            let unique: std::collections::HashSet<_> = round.iter().collect();
+            assert_eq!(
+                unique.len(),
+                round.len(),
+                "duplicate advertisements get only one attempt per round"
+            );
+        }
+        assert_eq!(attempts[0], modifiers[17]);
+        assert!(!attempts.iter().any(|modifier| modifiers[..4].contains(modifier)));
+        let visited: std::collections::HashSet<_> = attempts.iter().copied().collect();
+        let expected: std::collections::HashSet<_> = changed
+            .iter()
+            .copied()
+            .filter(|modifier| *modifier != Modifier::Invalid && !modifiers[..4].contains(modifier))
+            .collect();
+        assert_eq!(visited, expected);
+        assert_eq!(
+            try_layouts::<(), ()>(key.clone(), &[Modifier::Invalid], |_| {
+                panic!("an empty eligible set must not invoke the allocator");
+            }),
+            Err(None)
+        );
+
+        // A new source or target context inherits neither cursor nor rejections.
+        for new_key in [
+            LayoutKey {
+                source: ContextId::<MultiTexture>::new().erased(),
+                ..key.clone()
+            },
+            LayoutKey {
+                target: ContextId::<MultiTexture>::new().erased(),
+                ..key
+            },
+        ] {
+            attempts.clear();
+            assert_eq!(
+                try_layouts(new_key, &changed, |modifier| {
+                    attempts.push(modifier);
+                    if modifier == modifiers[0] {
+                        Ok(())
+                    } else {
+                        Err(((), false))
+                    }
+                }),
+                Ok(())
+            );
+            assert_eq!(attempts, [added, modifiers[0]]);
+        }
+    }
+
+    #[test]
+    fn layout_negotiation_and_metadata_are_bounded() {
+        LAYOUT_CACHE.with_borrow_mut(Vec::clear);
+        let modifiers: Vec<_> = (0..32).map(Modifier::from).collect();
+        let mut attempts = 0;
+        let _ = try_layouts::<(), _>(layout_key(), &modifiers, |_| {
+            attempts += 1;
+            Err(((), false))
+        });
+        assert_eq!(attempts, MAX_LAYOUT_ATTEMPTS);
+        for _ in 0..64 {
+            let _ = try_layouts(layout_key(), &modifiers, |_| Ok::<_, ((), bool)>(()));
+        }
+        LAYOUT_CACHE.with_borrow(|cache| assert_eq!(cache.len(), MAX_LAYOUT_CACHE));
+    }
+
+    #[derive(Debug)]
+    struct TestFence {
+        name: &'static str,
+        attempts: Arc<AtomicUsize>,
+        interruptions: usize,
+    }
+
+    impl Fence for TestFence {
+        fn is_signaled(&self) -> bool {
+            self.attempts.load(Ordering::Relaxed) > self.interruptions
+        }
+
+        fn wait(&self) -> Result<(), Interrupted> {
+            if self.attempts.fetch_add(1, Ordering::Relaxed) < self.interruptions {
+                Err(Interrupted)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn is_exportable(&self) -> bool {
+            false
+        }
+
+        fn export(&self) -> Option<OwnedFd> {
+            None
+        }
+    }
+
+    fn fence(name: &'static str, interruptions: usize) -> (SyncPoint, Arc<AtomicUsize>) {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        (
+            TestFence {
+                name,
+                attempts: attempts.clone(),
+                interruptions,
+            }
+            .into(),
+            attempts,
+        )
+    }
+
+    fn shadow(sync: SyncPoint) -> GpuSingleTexture {
+        // The test only uses buffer metadata; it never imports this fd into a renderer.
+        let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
+        let mut builder = Dmabuf::builder((16, 16), Fourcc::Argb8888, Modifier::Linear, DmabufFlags::empty());
+        builder.add_plane(fd, 0, 64);
+        GpuSingleTexture::Dma {
+            texture: Box::new(()),
+            dmabuf: builder.build().unwrap(),
+            sync: Some(sync),
+            spare: None,
+            source: ContextId::<MultiTexture>::new().erased(),
+        }
+    }
+
+    fn texture() -> MultiTexture {
+        MultiTexture::new(
+            (16, 16).into(),
+            Format {
+                code: Fourcc::Argb8888,
+                modifier: Modifier::Linear,
+            },
+        )
+    }
+
+    #[test]
+    fn shadow_pool_only_rotates_full_updates_within_memory_limit() {
+        let size = (3840, 2160).into();
+        let full = Rectangle::from_size(size);
+        assert!(can_rotate_shadow(size, Fourcc::Xrgb8888, None));
+        assert!(can_rotate_shadow(size, Fourcc::Xrgb8888, Some(&[full])));
+        assert!(!can_rotate_shadow(size, Fourcc::Xrgb8888, Some(&[])));
+        assert!(!can_rotate_shadow(
+            size,
+            Fourcc::Xrgb8888,
+            Some(&[Rectangle::new((100, 100).into(), (200, 100).into())])
+        ));
+        assert!(!can_rotate_shadow(
+            (7680, 4320).into(),
+            Fourcc::Abgr16161616f,
+            None
+        ));
+        assert!(!can_rotate_shadow(size, Fourcc::C8, None));
+    }
+
+    #[test]
+    fn shadow_pool_records_reads_on_the_sampled_slot_after_rotation() {
+        let gpu = ContextId::<MultiTexture>::new().erased();
+        let texture = texture();
+        let mut current = shadow(fence("current producer", 0).0);
+        let old = shadow(fence("spare producer", 0).0);
+        let GpuSingleTexture::Dma {
+            dmabuf: old_buffer,
+            texture: old_texture,
+            sync: old_sync,
+            ..
+        } = old
+        else {
+            unreachable!()
+        };
+        let sampled = old_buffer.clone();
+        let GpuSingleTexture::Dma { spare, .. } = &mut current else {
+            unreachable!()
+        };
+        *spare = Some((old_buffer, old_texture, old_sync));
+        texture.0.lock().unwrap().textures.insert(gpu.clone(), current);
+        let (reader, waits) = fence("spare consumer", 2);
+        texture.record_shadow_read_sync(&gpu, &sampled, &reader);
+        assert_eq!(
+            texture
+                .needs_synchronization(&gpu)
+                .unwrap()
+                .get::<TestFence>()
+                .unwrap()
+                .name,
+            "current producer"
+        );
+        let inner = texture.0.lock().unwrap();
+        let GpuSingleTexture::Dma {
+            spare: Some((_, _, Some(sync))),
+            ..
+        } = &inner.textures[&gpu]
+        else {
+            unreachable!()
+        };
+        assert_eq!(sync.get::<TestFence>().unwrap().name, "spare consumer");
+        wait_for_sync(sync);
+        assert_eq!(waits.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn shadow_reuse_waits_for_the_last_reader_on_its_own_gpu() {
+        let first_gpu = ContextId::<MultiTexture>::new().erased();
+        let other_gpu = ContextId::<MultiTexture>::new().erased();
+        let texture = texture();
+        let (producer, producer_waits) = fence("producer", 1);
+        let (other_producer, other_waits) = fence("other producer", 0);
+        {
+            let mut inner = texture.0.lock().unwrap();
+            inner.textures.insert(first_gpu.clone(), shadow(producer));
+            inner.textures.insert(other_gpu.clone(), shadow(other_producer));
+        }
+
+        // The first draw consumes the copy's producer dependency.
+        let producer = texture.needs_synchronization(&first_gpu).unwrap();
+        assert_eq!(producer.get::<TestFence>().unwrap().name, "producer");
+        wait_for_sync(&producer);
+        assert_eq!(producer_waits.load(Ordering::Relaxed), 2);
+        assert!(texture.needs_synchronization(&first_gpu).is_none());
+
+        // Two frames read the same shadow without a client buffer update in between.
+        // The next copy must wait for the last read, not reuse the consumed producer fence.
+        let (first_read, first_read_waits) = fence("first reader", 0);
+        let (last_read, last_read_waits) = fence("last reader", 2);
+        texture.record_read_sync(&first_gpu, &first_read);
+        texture.record_read_sync(&first_gpu, &last_read);
+        let before_reuse = texture.needs_synchronization(&first_gpu).unwrap();
+        assert_eq!(before_reuse.get::<TestFence>().unwrap().name, "last reader");
+        assert!(!before_reuse.is_reached());
+        wait_for_sync(&before_reuse);
+        assert!(before_reuse.is_reached());
+        assert_eq!(last_read_waits.load(Ordering::Relaxed), 3);
+        assert_eq!(first_read_waits.load(Ordering::Relaxed), 0);
+
+        // A different GPU's shadow retains its independent dependency.
+        let other = texture.needs_synchronization(&other_gpu).unwrap();
+        assert_eq!(other.get::<TestFence>().unwrap().name, "other producer");
+        assert_eq!(other_waits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn consumer_fences_do_not_create_or_replace_non_shadow_textures() {
+        let direct_gpu = ContextId::<MultiTexture>::new().erased();
+        let absent_gpu = ContextId::<MultiTexture>::new().erased();
+        let texture = texture();
+        texture
+            .0
+            .lock()
+            .unwrap()
+            .textures
+            .insert(direct_gpu.clone(), GpuSingleTexture::Direct(Box::new(42_u32)));
+        let (read, _) = fence("reader", 0);
+
+        texture.record_read_sync(&direct_gpu, &read);
+        texture.record_read_sync(&absent_gpu, &read);
+        assert!(texture.needs_synchronization(&direct_gpu).is_none());
+        assert!(texture.needs_synchronization(&absent_gpu).is_none());
+        let inner = texture.0.lock().unwrap();
+        assert_eq!(inner.textures.len(), 1);
+        let GpuSingleTexture::Direct(value) = &inner.textures[&direct_gpu] else {
+            panic!("recording a read replaced a direct texture");
+        };
+        assert_eq!(value.downcast_ref::<u32>(), Some(&42));
+    }
+
+    #[test]
+    fn cpu_wait_fallback_retries_until_completion() {
+        let (sync, attempts) = fence("interrupted fence", 4);
+        wait_for_sync(&sync);
+        assert_eq!(attempts.load(Ordering::Relaxed), 5);
+        assert!(sync.is_reached());
+
+        // The no-fence fallback must also work and finish immediately.
+        wait_for_sync(&SyncPoint::signaled());
+    }
+
+    #[test]
+    fn failed_frame_discards_only_the_affected_gpu_shadow() {
+        let failed_gpu = ContextId::<MultiTexture>::new().erased();
+        let other_gpu = ContextId::<MultiTexture>::new().erased();
+        let direct_gpu = ContextId::<MultiTexture>::new().erased();
+        let texture = texture();
+        let failed_shadow = shadow(SyncPoint::signaled());
+        let old_buffer = match &failed_shadow {
+            GpuSingleTexture::Dma { dmabuf, .. } => dmabuf.weak(),
+            _ => unreachable!(),
+        };
+        {
+            let mut inner = texture.0.lock().unwrap();
+            inner.textures.insert(failed_gpu.clone(), failed_shadow);
+            inner
+                .textures
+                .insert(other_gpu.clone(), shadow(fence("other GPU", 0).0));
+            inner
+                .textures
+                .insert(direct_gpu.clone(), GpuSingleTexture::Direct(Box::new(())));
+        }
+
+        // A finish failure must make the next import allocate a fresh DMA shadow,
+        // even after the failed frame consumed the previous producer dependency.
+        let _producer = texture.needs_synchronization(&failed_gpu).unwrap();
+        texture.discard_shadow(&failed_gpu);
+        assert!(old_buffer.is_gone());
+        assert!(!texture.0.lock().unwrap().textures.contains_key(&failed_gpu));
+        let other = texture.needs_synchronization(&other_gpu).unwrap();
+        assert_eq!(other.get::<TestFence>().unwrap().name, "other GPU");
+
+        texture.discard_shadow(&direct_gpu);
+        assert!(matches!(
+            texture.0.lock().unwrap().textures.get(&direct_gpu),
+            Some(GpuSingleTexture::Direct(_))
+        ));
     }
 }

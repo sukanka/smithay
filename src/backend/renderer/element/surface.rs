@@ -298,10 +298,11 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     {
         let buffer = data.buffer()?.clone();
 
-        let texture = if let Ok(spb) = crate::wayland::single_pixel_buffer::get_single_pixel_buffer(&buffer) {
-            WaylandSurfaceTexture::SolidColor(Color32F::from(spb.rgba32f()))
+        let texture = if let Some(texture) = data.texture(renderer.context_id()) {
+            WaylandSurfaceTexture::Texture(texture.clone())
         } else {
-            WaylandSurfaceTexture::Texture(data.texture(renderer.context_id())?.clone())
+            let spb = crate::wayland::single_pixel_buffer::get_single_pixel_buffer(&buffer).ok()?;
+            WaylandSurfaceTexture::SolidColor(Color32F::from(spb.rgba32f()))
         };
 
         Some(Self {
@@ -341,6 +342,10 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
     }
 
     /// Get the buffer texture
+    ///
+    /// When sampling this texture outside [`RenderElement::draw`], keep the accompanying
+    /// [`Buffer`] alive and wrap the renderer calls in `Buffer::with_read_source` (available
+    /// with the `backend_drm` feature) to retain and publish the read dependencies.
     pub fn texture(&self) -> &WaylandSurfaceTexture<R> {
         &self.texture
     }
@@ -450,6 +455,13 @@ where
 {
     #[inline]
     fn underlying_storage(&self, _renderer: &mut R) -> Option<UnderlyingStorage<'_>> {
+        // A texture-backed single pixel needs the shader transform. Advertising its
+        // raw buffer would let the DRM compositor fold it into the clear color.
+        if matches!(self.texture, WaylandSurfaceTexture::Texture(_))
+            && crate::wayland::single_pixel_buffer::get_single_pixel_buffer(&self.buffer).is_ok()
+        {
+            return None;
+        }
         Some(UnderlyingStorage::Wayland(&self.buffer))
     }
 
@@ -465,15 +477,28 @@ where
         _cache: Option<&UserDataMap>,
     ) -> Result<(), R::Error> {
         match self.texture {
-            WaylandSurfaceTexture::Texture(ref texture) => frame.render_texture_from_to(
-                texture,
-                src,
-                dst,
-                damage,
-                opaque_regions,
-                self.buffer_transform,
-                self.alpha,
-            ),
+            WaylandSurfaceTexture::Texture(ref texture) => {
+                let draw = || {
+                    frame.render_texture_from_to(
+                        texture,
+                        src,
+                        dst,
+                        damage,
+                        opaque_regions,
+                        self.buffer_transform,
+                        self.alpha,
+                    )
+                };
+                #[cfg(feature = "backend_drm")]
+                {
+                    self.buffer.with_read_source(draw)
+                }
+                #[cfg(not(feature = "backend_drm"))]
+                {
+                    let mut draw = draw;
+                    draw()
+                }
+            }
             WaylandSurfaceTexture::SolidColor(color) => frame.draw_solid(dst, damage, color * self.alpha),
         }
     }

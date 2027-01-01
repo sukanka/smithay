@@ -32,6 +32,7 @@ use std::{
 };
 
 use ash::{ext, khr, vk};
+use smallvec::{SmallVec, smallvec};
 use tracing::{info_span, instrument, trace, warn};
 
 use crate::{
@@ -63,6 +64,12 @@ mod frame;
 mod shaders;
 mod texture;
 
+#[cfg(test)]
+mod descriptor_pool_tests;
+
+#[cfg(test)]
+mod upload_tests;
+
 pub use custom::{
     CustomUniform, CustomUniformDecl, CustomUniformKind, CustomUniformValue, MAX_CUSTOM_PARAMS_SIZE,
     MAX_CUSTOM_TEXTURES, OwnedCustomUniform, VulkanPixelProgram, texture_bindings_glsl, uniform_block_glsl,
@@ -73,7 +80,7 @@ pub use frame::{CustomPass, VulkanFrame, VulkanFrameGuard};
 pub use texture::{VulkanTarget, VulkanTexture, VulkanTextureMapping};
 
 use fence::BinarySemaphore;
-use format::{FormatInfo, FormatMapping};
+use format::{FormatInfo, FormatMapping, MemoryLayout};
 use texture::{InnerTexture, RenderBuffer, TargetInner};
 
 /// Resources whose destruction is deferred until a timeline point completes.
@@ -88,6 +95,10 @@ pub(super) enum CleanupItem {
     ShaderModule(vk::ShaderModule),
 }
 
+/// A descriptor pool and the number of its sets that are currently allocated.
+///
+/// Sets stay counted until `vkFreeDescriptorSets` succeeds, so capacity is never handed out
+/// twice while a set is still alive in a texture or in-flight submission.
 struct DescriptorPoolEntry {
     pool: vk::DescriptorPool,
     allocated: u32,
@@ -104,6 +115,8 @@ pub(super) struct Device {
     pub(super) external_semaphore_fd: Option<khr::external_semaphore_fd::Device>,
     pub(super) memory_props: vk::PhysicalDeviceMemoryProperties,
     cleanup: Mutex<Vec<(u64, CleanupItem)>>,
+    /// Pools outlive the renderer when textures still own descriptor sets. The mutex also
+    /// provides Vulkan's external synchronization for allocating and freeing pool contents.
     descriptor_pools: Mutex<Vec<DescriptorPoolEntry>>,
 }
 
@@ -123,8 +136,8 @@ impl Device {
         guard.extend(items.into_iter().map(|item| (point, item)));
     }
 
-    fn completed_point(&self) -> u64 {
-        unsafe { self.raw.get_semaphore_counter_value(self.timeline) }.unwrap_or(u64::MAX)
+    fn completed_point(&self) -> Result<u64, vk::Result> {
+        unsafe { self.raw.get_semaphore_counter_value(self.timeline) }
     }
 
     unsafe fn destroy_item(&self, item: CleanupItem) {
@@ -142,7 +155,8 @@ impl Device {
                         .position(|entry| entry.pool == pool)
                         .expect("unknown descriptor pool");
                     if let Err(err) = self.raw.free_descriptor_sets(pool, &[set]) {
-                        tracing::error!(?err, "Failed to free Vulkan descriptor set");
+                        // Pool capacity is only returned once the set is really freed.
+                        warn!(?err, "Failed to free Vulkan descriptor set");
                         return;
                     }
                     pools[pos].allocated = pools[pos]
@@ -198,7 +212,11 @@ impl Device {
                         entry.allocated += 1;
                         return Ok((entry.pool, sets[0]));
                     }
-                    Err(vk::Result::ERROR_FRAGMENTED_POOL | vk::Result::ERROR_OUT_OF_POOL_MEMORY) => continue,
+                    // Pools hold both sampled-image and uniform-buffer sets, so one type can
+                    // be exhausted before `max_sets` is reached; try the next pool instead.
+                    Err(vk::Result::ERROR_FRAGMENTED_POOL | vk::Result::ERROR_OUT_OF_POOL_MEMORY) => {
+                        continue;
+                    }
                     Err(err) => return Err(err.into()),
                 }
             }
@@ -262,9 +280,8 @@ impl Drop for Device {
 ///
 /// The parameter block is ported from niri's `niri_blend` GLSL stage: it can encode
 /// electrical sRGB content into PQ/BT.2020 for HDR outputs, handle extended-linear
-/// (scRGB-style) content, convert PQ content back to SDR with ICtCp tone mapping, and
-/// re-encode PQ content through a gamut matrix. All fields zero (the default) is a
-/// passthrough.
+/// (scRGB-style) content, and convert PQ and HLG through linear BT.2020 with ICtCp
+/// tone mapping for HDR or SDR. All fields zero (the default) is a passthrough.
 ///
 /// Boolean parameters use 0.0 / 1.0. See `shaders/texture.frag` for the exact semantics.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -285,13 +302,20 @@ pub struct ColorBlendParams {
     pub tm_v: f32,
     pub tm_ref_scale: f32,
     pub tm_out_scale: f32,
-    /// Column-major 3x3 gamut conversion matrix, used when `use_gamut` is set.
+    /// Convert content into linear BT.2020 (1.0 = 100 cd/m²) for floating-point blending.
+    pub linear_target: f32,
+    /// Encode the composited linear BT.2020 primary plane as opaque PQ over black.
+    /// Use 1.0 for plain encoding or 2.0 for ordered dithering to a 10-bit target.
+    pub encode_pq: f32,
+    /// HLG reference display peak / 10,000 cd/m². Zero disables HLG decoding.
+    pub hlg_scale: f32,
+    /// Column-major gamut matrix. PQ and HLG use source to BT.2020 even on SDR outputs.
     pub gamut: [f32; 9],
 }
 
 impl ColorBlendParams {
-    /// std140 layout of the shader's parameter block: 13 tightly packed scalars, rounded up
-    /// to the next 16-byte boundary, followed by a mat3 (three vec4-aligned columns).
+    /// std140 layout of the shader's parameter block: 16 tightly packed scalars
+    /// followed by a mat3 (three vec4-aligned columns).
     pub(super) fn to_std140(self) -> [f32; PARAMS_FLOATS] {
         let mut out = [0.0f32; PARAMS_FLOATS];
         out[0] = self.hdr_pq;
@@ -307,6 +331,9 @@ impl ColorBlendParams {
         out[10] = self.tm_v;
         out[11] = self.tm_ref_scale;
         out[12] = self.tm_out_scale;
+        out[13] = self.linear_target;
+        out[14] = self.encode_pq;
+        out[15] = self.hlg_scale;
         for col in 0..3 {
             for row in 0..3 {
                 out[16 + col * 4 + row] = self.gamut[col * 3 + row];
@@ -320,6 +347,112 @@ impl ColorBlendParams {
 pub(super) const PARAMS_FLOATS: usize = 28;
 /// Fixed range of the ring buffer descriptor; parameter blocks must fit inside.
 pub(super) const PARAMS_RANGE: u32 = 512;
+const PARAMS_RING_SIZE: u32 = 64 * 1024;
+const MAX_CACHED_PARAMS_RINGS: usize = 8;
+const MAX_CACHED_UPLOAD_BUFFERS: usize = 4;
+const MAX_CACHED_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
+
+fn check_region<K>(size: Size<i32, K>, region: Rectangle<i32, K>) -> Result<(), VulkanError> {
+    let fits = |start: i32, len: i32, limit: i32| {
+        start >= 0 && len > 0 && start.checked_add(len).is_some_and(|end| end <= limit)
+    };
+    if !fits(region.loc.x, region.size.w, size.w) || !fits(region.loc.y, region.size.h, size.h) {
+        return Err(VulkanError::OutOfBounds);
+    }
+    Ok(())
+}
+
+/// Full source image. A wl_shm client can modify its pool, so never borrow it as a Rust slice.
+struct Upload<'a> {
+    ptr: *const u8,
+    layout: MemoryLayout,
+    _lifetime: std::marker::PhantomData<&'a ()>,
+}
+
+impl<'a> Upload<'a> {
+    fn new(data: &'a [u8], layout: MemoryLayout) -> Result<Self, VulkanError> {
+        if data.len() < layout.len {
+            return Err(VulkanError::UnexpectedSize);
+        }
+        Ok(Self {
+            ptr: data.as_ptr(),
+            layout,
+            _lifetime: std::marker::PhantomData,
+        })
+    }
+
+    /// # Safety
+    /// `ptr` must point to a readable pool of `len` bytes for the lifetime of the upload.
+    #[cfg(feature = "wayland_frontend")]
+    unsafe fn from_shm(
+        ptr: *const u8,
+        len: usize,
+        data: &'a crate::wayland::shm::BufferData,
+    ) -> Result<Self, VulkanError> {
+        let format = crate::wayland::shm::shm_format_to_fourcc(data.format)
+            .filter(|format| format::MEM_FORMATS.contains(format))
+            .ok_or(VulkanError::UnsupportedWlPixelFormat(data.format))?;
+        if data.width <= 0 || data.height <= 0 {
+            return Err(VulkanError::UnexpectedSize);
+        }
+        let offset = usize::try_from(data.offset).map_err(|_| VulkanError::UnexpectedSize)?;
+        let stride = usize::try_from(data.stride).map_err(|_| VulkanError::UnexpectedSize)?;
+        let layout = MemoryLayout::new(format, (data.width, data.height).into(), Some(stride))?;
+        if offset
+            .checked_add(layout.len)
+            .is_none_or(|end| end > len || end > isize::MAX as usize)
+        {
+            return Err(VulkanError::UnexpectedSize);
+        }
+        // SAFETY: the complete image, including all intervening row padding, fits in the pool.
+        Ok(Self {
+            ptr: unsafe { ptr.add(offset) },
+            layout,
+            _lifetime: std::marker::PhantomData,
+        })
+    }
+}
+
+/// Mapped transfer storage. A cached allocation is reusable only after its submission completes.
+struct UploadBuffer {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *mut u8,
+    capacity: u64,
+}
+
+impl UploadBuffer {
+    fn defer_destroy(self, device: &Device, point: u64) {
+        device.defer_destroy(
+            point,
+            vec![CleanupItem::Buffer(self.buffer), CleanupItem::Memory(self.memory)],
+        );
+    }
+}
+
+/// Persistently mapped parameter storage, exclusively owned by a frame or the renderer pool.
+struct ParamsRing {
+    buffer: vk::Buffer,
+    memory: vk::DeviceMemory,
+    ptr: *mut u8,
+    ds_pool: vk::DescriptorPool,
+    ds: vk::DescriptorSet,
+    capacity: u32,
+    used: u32,
+}
+
+impl ParamsRing {
+    fn defer_destroy(self, device: &Device, point: u64) {
+        device.defer_destroy(
+            point,
+            vec![
+                CleanupItem::DescriptorSet(self.ds_pool, self.ds),
+                CleanupItem::Buffer(self.buffer),
+                CleanupItem::Memory(self.memory),
+            ],
+        );
+    }
+}
 
 /// Key identifying a cached graphics pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -358,7 +491,7 @@ impl PushConstants {
 #[derive(Debug)]
 struct InFlight {
     point: u64,
-    command_buffers: Vec<vk::CommandBuffer>,
+    command_buffers: SmallVec<[vk::CommandBuffer; 2]>,
 }
 
 const DESCRIPTOR_POOL_SIZE: u32 = 256;
@@ -389,6 +522,10 @@ pub struct VulkanRenderer {
     params_ds_layout: vk::DescriptorSetLayout,
     /// Minimum alignment for parameter ring offsets.
     pub(super) params_align: u32,
+    /// Parameter blocks retained with their last-use timeline point. Only completed blocks
+    /// may be acquired; the pool never waits for an in-flight block to become available.
+    params_rings: Vec<(u64, ParamsRing)>,
+    upload_buffers: Vec<(u64, UploadBuffer)>,
     /// Pipeline layouts by texture count; index 1 equals `pipeline_layout`.
     pub(super) pipeline_layouts: [vk::PipelineLayout; custom::MAX_CUSTOM_TEXTURES + 1],
     pipeline_layout: vk::PipelineLayout,
@@ -411,6 +548,8 @@ pub struct VulkanRenderer {
     downscale_filter: TextureFilter,
     upscale_filter: TextureFilter,
     debug_flags: DebugFlags,
+    opaque_damage: Vec<Rectangle<i32, Physical>>,
+    non_opaque_damage: Vec<Rectangle<i32, Physical>>,
 
     /// Default color blend parameters applied to texture draws without a per-draw override.
     pub(super) default_color_params: Option<ColorBlendParams>,
@@ -673,6 +812,8 @@ impl VulkanRenderer {
             texture_ds_layouts,
             params_ds_layout,
             params_align,
+            params_rings: Vec::new(),
+            upload_buffers: Vec::new(),
             pipeline_layouts,
             pipeline_layout,
             pipelines: HashMap::new(),
@@ -687,6 +828,8 @@ impl VulkanRenderer {
             downscale_filter: TextureFilter::Linear,
             upscale_filter: TextureFilter::Linear,
             debug_flags: DebugFlags::empty(),
+            opaque_damage: Vec::new(),
+            non_opaque_damage: Vec::new(),
             default_color_params: None,
             solid_color_transform: None,
             user_data: UserDataMap::default(),
@@ -866,9 +1009,76 @@ impl VulkanRenderer {
         &self.device
     }
 
+    fn acquire_params_ring(&mut self) -> Result<ParamsRing, VulkanError> {
+        if !self.params_rings.is_empty() {
+            // Reusing a mapping requires positive proof of completion. A failed timeline query
+            // must never authorize overwriting it.
+            let completed = self.device.completed_point()?;
+            if let Some(index) = self
+                .params_rings
+                .iter()
+                .position(|(point, _)| *point <= completed)
+            {
+                let (_, mut ring) = self.params_rings.swap_remove(index);
+                ring.used = 0;
+                return Ok(ring);
+            }
+        }
+
+        let (buffer, memory, ptr) =
+            self.create_host_buffer(u64::from(PARAMS_RING_SIZE), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let (ds_pool, ds) = match self.allocate_descriptor_set(self.params_ds_layout) {
+            Ok(allocation) => allocation,
+            Err(err) => {
+                unsafe {
+                    self.device.raw.destroy_buffer(buffer, None);
+                    self.device.raw.free_memory(memory, None);
+                }
+                return Err(err);
+            }
+        };
+        let buffer_info = [vk::DescriptorBufferInfo::default()
+            .buffer(buffer)
+            .offset(0)
+            .range(u64::from(PARAMS_RANGE))];
+        let write = vk::WriteDescriptorSet::default()
+            .dst_set(ds)
+            .dst_binding(0)
+            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
+            .buffer_info(&buffer_info);
+        unsafe { self.device.raw.update_descriptor_sets(&[write], &[]) };
+
+        Ok(ParamsRing {
+            buffer,
+            memory,
+            ptr: ptr.cast(),
+            ds_pool,
+            ds,
+            capacity: PARAMS_RING_SIZE,
+            used: 0,
+        })
+    }
+
+    fn recycle_params_ring(&mut self, point: u64, ring: ParamsRing) {
+        if self.params_rings.len() < MAX_CACHED_PARAMS_RINGS {
+            self.params_rings.push((point, ring));
+        } else {
+            // Bound retained memory without blocking a frame that needs more storage.
+            ring.defer_destroy(&self.device, point);
+        }
+    }
+
     /// Processes deferred cleanup and recycles completed command buffers.
     fn cleanup(&mut self) {
-        let completed = self.device.completed_point();
+        let completed = match self.device.completed_point() {
+            Ok(completed) => completed,
+            Err(err) => {
+                // Failed queries (including OOM) do not prove GPU completion. Retain both
+                // command buffers and deferred resources until completion can be confirmed.
+                warn!(?err, "Unable to query Vulkan completion for resource cleanup");
+                return;
+            }
+        };
         let mut i = 0;
         while i < self.in_flight.len() {
             if self.in_flight[i].point <= completed {
@@ -934,7 +1144,7 @@ impl VulkanRenderer {
 
         let export_semaphore = with_export.then(|| self.create_export_semaphore()).flatten();
 
-        let mut wait_infos: Vec<vk::SemaphoreSubmitInfo<'_>> = Vec::new();
+        let mut wait_infos: SmallVec<[vk::SemaphoreSubmitInfo<'_>; 8]> = SmallVec::new();
         for sem in &binary_waits {
             wait_infos.push(
                 vk::SemaphoreSubmitInfo::default()
@@ -951,7 +1161,7 @@ impl VulkanRenderer {
             );
         }
 
-        let mut signal_infos = vec![
+        let mut signal_infos: SmallVec<[vk::SemaphoreSubmitInfo<'_>; 2]> = smallvec![
             vk::SemaphoreSubmitInfo::default()
                 .semaphore(self.device.timeline)
                 .value(point)
@@ -965,7 +1175,7 @@ impl VulkanRenderer {
             );
         }
 
-        let cb_infos: Vec<_> = command_buffers
+        let cb_infos: SmallVec<[vk::CommandBufferSubmitInfo<'_>; 2]> = command_buffers
             .iter()
             .map(|cb| vk::CommandBufferSubmitInfo::default().command_buffer(*cb))
             .collect();
@@ -994,7 +1204,7 @@ impl VulkanRenderer {
         self.timeline_point = point;
         self.in_flight.push(InFlight {
             point,
-            command_buffers: command_buffers.to_vec(),
+            command_buffers: SmallVec::from_slice(command_buffers),
         });
         // Imported wait semaphores can be destroyed once the submission completed.
         self.device.defer_destroy(
@@ -1277,6 +1487,7 @@ impl VulkanRenderer {
         Ok(set)
     }
 
+    /// Allocates a descriptor set from the device-wide pool cache.
     pub(super) fn allocate_descriptor_set(
         &mut self,
         layout: vk::DescriptorSetLayout,
@@ -1288,9 +1499,9 @@ impl VulkanRenderer {
     fn import_dmabuf_image(
         &self,
         dmabuf: &Dmabuf,
-        usage: vk::ImageUsageFlags,
+        mut usage: vk::ImageUsageFlags,
         initial_layout: vk::ImageLayout,
-    ) -> Result<(vk::Image, Vec<vk::DeviceMemory>), VulkanError> {
+    ) -> Result<(vk::Image, Vec<vk::DeviceMemory>, vk::FormatFeatureFlags), VulkanError> {
         let format = dmabuf.format();
         let info = self
             .formats
@@ -1315,6 +1526,25 @@ impl VulkanRenderer {
         }
         if dmabuf.num_planes() != modifier_info.plane_count as usize {
             return Err(VulkanError::DmabufImport("unexpected plane count"));
+        }
+
+        // Keep sample-only modifiers usable. A copy requires TRANSFER_SRC on the image
+        // itself, and the combined usage can have a smaller limit than sampling alone.
+        let mut readback = modifier_info.features;
+        if !for_render && readback.contains(vk::FormatFeatureFlags::TRANSFER_SRC) {
+            let with_copy = usage | vk::ImageUsageFlags::TRANSFER_SRC;
+            let extent = format::max_extent_for(
+                self.physical_device(),
+                mapping.vk,
+                vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT,
+                with_copy,
+                Some(format.modifier.into()),
+            );
+            if extent.is_some_and(|max| size.w as u32 <= max.width && size.h as u32 <= max.height) {
+                usage = with_copy;
+            } else {
+                readback = vk::FormatFeatureFlags::empty();
+            }
         }
 
         let plane_layouts: Vec<vk::SubresourceLayout> = dmabuf
@@ -1421,7 +1651,7 @@ impl VulkanRenderer {
             return Err(err.into());
         }
 
-        Ok((image, vec![memory]))
+        Ok((image, vec![memory], readback))
     }
 
     fn create_image_view(
@@ -1558,44 +1788,137 @@ impl VulkanRenderer {
         }
     }
 
-    /// Uploads `data` into `region` of the texture image.
+    fn acquire_upload_buffer(&mut self, size: u64) -> Result<UploadBuffer, VulkanError> {
+        if !self.upload_buffers.is_empty() {
+            let completed = self.device.completed_point()?;
+            let best = self
+                .upload_buffers
+                .iter()
+                .enumerate()
+                .filter(|(_, (point, buffer))| *point <= completed && buffer.capacity >= size)
+                .min_by_key(|(_, (_, buffer))| buffer.capacity)
+                .map(|(index, _)| index);
+            if let Some(index) = best {
+                return Ok(self.upload_buffers.swap_remove(index).1);
+            }
+            // Replace an undersized completed allocation when a surface grows. Otherwise
+            // small idle buffers could fill the cache and prevent larger uploads being cached.
+            if let Some(index) = self
+                .upload_buffers
+                .iter()
+                .position(|(point, _)| *point <= completed)
+            {
+                let (point, buffer) = self.upload_buffers.swap_remove(index);
+                buffer.defer_destroy(&self.device, point);
+            }
+        }
+        let (buffer, memory, ptr) = self.create_host_buffer(size, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        Ok(UploadBuffer {
+            buffer,
+            memory,
+            ptr: ptr.cast(),
+            capacity: size,
+        })
+    }
+
+    fn recycle_upload_buffer(&mut self, point: u64, buffer: UploadBuffer) {
+        let cached_bytes: u64 = self.upload_buffers.iter().map(|(_, b)| b.capacity).sum();
+        if self.upload_buffers.len() < MAX_CACHED_UPLOAD_BUFFERS
+            && buffer.capacity <= MAX_CACHED_UPLOAD_BYTES.saturating_sub(cached_bytes)
+        {
+            self.upload_buffers.push((point, buffer));
+        } else {
+            buffer.defer_destroy(&self.device, point);
+        }
+    }
+
+    /// Uploads all damaged regions with one staging allocation and queue submission.
+    #[profiling::function]
     fn upload_memory(
         &mut self,
         texture: &VulkanTexture,
-        data: &[u8],
-        data_stride_pixels: i32,
-        data_offset: Rectangle<i32, BufferCoord>,
-        first_upload: bool,
+        source: Upload<'_>,
+        damage: &[Rectangle<i32, BufferCoord>],
     ) -> Result<(), VulkanError> {
-        let bpp = format::bytes_per_pixel(texture.0.format)
-            .ok_or(VulkanError::UnsupportedFormat(texture.0.format))? as i32;
-        let region = data_offset;
+        let MemoryLayout {
+            size,
+            format,
+            bpp,
+            stride,
+            ..
+        } = source.layout;
+        debug_assert_eq!(size, texture.0.size);
+        debug_assert_eq!(format, texture.0.format);
+        let full = Rectangle::from_size(size);
+        // The shaper operates in physical coordinates; these are the same pixel coordinates
+        // as the source buffer, without a scale or transform. Its disjoint output also avoids
+        // overlapping destination regions in a single Vulkan copy command.
+        let mut regions: Vec<Rectangle<i32, Physical>> = damage
+            .iter()
+            .filter(|rect| rect.size.w > 0 && rect.size.h > 0)
+            .filter_map(|rect| rect.intersection(full))
+            .map(|rect| Rectangle::new((rect.loc.x, rect.loc.y).into(), (rect.size.w, rect.size.h).into()))
+            .collect();
+        let mut shaper: super::damage::DamageShaper = Default::default();
+        shaper.shape_damage(&mut regions);
+        if regions.is_empty() {
+            return Ok(());
+        }
 
-        let needed = (region.size.w * region.size.h * bpp) as u64;
-        let (buffer, memory, ptr) = self.create_host_buffer(needed, vk::BufferUsageFlags::TRANSFER_SRC)?;
-
-        // Copy the damaged rows into the staging buffer (tightly packed).
-        unsafe {
-            let dst = ptr as *mut u8;
-            let row_bytes = (region.size.w * bpp) as usize;
-            for row in 0..region.size.h {
-                let src_offset = (((region.loc.y + row) * data_stride_pixels + region.loc.x) * bpp) as usize;
-                std::ptr::copy_nonoverlapping(
-                    data.as_ptr().add(src_offset),
-                    dst.add(row as usize * row_bytes),
-                    row_bytes,
-                );
+        // Each region is packed separately, so Vulkan's bufferRowLength stays zero even for shm.
+        let mut copies = Vec::with_capacity(regions.len());
+        let mut needed = 0usize;
+        for region in &regions {
+            let width = region.size.w as usize;
+            let height = region.size.h as usize;
+            check_region((size.w, size.h).into(), *region)?;
+            copies.push(
+                vk::BufferImageCopy::default()
+                    .buffer_offset(needed as u64)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(vk::ImageAspectFlags::COLOR)
+                            .layer_count(1),
+                    )
+                    .image_offset(vk::Offset3D {
+                        x: region.loc.x,
+                        y: region.loc.y,
+                        z: 0,
+                    })
+                    .image_extent(vk::Extent3D {
+                        width: width as u32,
+                        height: height as u32,
+                        depth: 1,
+                    }),
+            );
+            needed = width
+                .checked_mul(height)
+                .and_then(|pixels| pixels.checked_mul(bpp))
+                .and_then(|bytes| needed.checked_add(bytes))
+                .filter(|bytes| *bytes <= isize::MAX as usize)
+                .ok_or(VulkanError::UnexpectedSize)?;
+        }
+        let staging = self.acquire_upload_buffer(needed as u64)?;
+        for (region, copy) in regions.iter().zip(&copies) {
+            let row_bytes = region.size.w as usize * bpp;
+            for row in 0..region.size.h as usize {
+                let src_offset = (region.loc.y as usize + row) * stride + region.loc.x as usize * bpp;
+                // SAFETY: the entire source is validated, the region is within it and the
+                // allocation fits all packed regions. No reference to client memory is created.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        source.ptr.add(src_offset),
+                        staging.ptr.add(copy.buffer_offset as usize + row * row_bytes),
+                        row_bytes,
+                    );
+                }
             }
         }
 
         let image = texture.0.image;
-        let old_layout = if first_upload {
-            vk::ImageLayout::UNDEFINED
-        } else {
-            *texture.0.layout.lock().unwrap()
-        };
+        let old_layout = *texture.0.layout.lock().unwrap();
 
-        let (point, _) = self.submit_one_shot(
+        let submission = self.submit_one_shot(
             |raw, cb| {
                 unsafe {
                     image_barrier(
@@ -1609,31 +1932,12 @@ impl VulkanRenderer {
                         vk::PipelineStageFlags2::TRANSFER,
                         vk::AccessFlags2::TRANSFER_WRITE,
                     );
-                    let copy = vk::BufferImageCopy::default()
-                        .buffer_offset(0)
-                        .buffer_row_length(0)
-                        .buffer_image_height(0)
-                        .image_subresource(
-                            vk::ImageSubresourceLayers::default()
-                                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                                .layer_count(1),
-                        )
-                        .image_offset(vk::Offset3D {
-                            x: region.loc.x,
-                            y: region.loc.y,
-                            z: 0,
-                        })
-                        .image_extent(vk::Extent3D {
-                            width: region.size.w as u32,
-                            height: region.size.h as u32,
-                            depth: 1,
-                        });
                     raw.cmd_copy_buffer_to_image(
                         cb,
-                        buffer,
+                        staging.buffer,
                         image,
                         vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                        &[copy],
+                        &copies,
                     );
                     image_barrier(
                         raw,
@@ -1649,10 +1953,18 @@ impl VulkanRenderer {
                 }
                 Ok(())
             },
-            vec![CleanupItem::Buffer(buffer), CleanupItem::Memory(memory)],
+            Vec::new(),
             Vec::new(),
             false,
-        )?;
+        );
+        let (point, _) = match submission {
+            Ok(submission) => submission,
+            Err(err) => {
+                staging.defer_destroy(&self.device, self.timeline_point);
+                return Err(err);
+            }
+        };
+        self.recycle_upload_buffer(point, staging);
 
         *texture.0.layout.lock().unwrap() = vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
         texture.0.mark_used(point);
@@ -1794,10 +2106,16 @@ impl Drop for VulkanRenderer {
             for (_, sampler) in self.samplers.drain() {
                 raw.destroy_sampler(sampler, None);
             }
-            // Drop cached textures and buffers first so their cleanup lands in the queue;
-            // remaining descriptor pools are destroyed when `Device` drops.
+            // Drop cached textures and buffers so their cleanup lands in the queue. Pools belong
+            // to Device: external textures can outlive this renderer and release their sets later.
             self.dmabuf_textures.clear();
             self.render_buffers.clear();
+            for (point, ring) in self.params_rings.drain(..) {
+                ring.defer_destroy(&self.device, point);
+            }
+            for (point, buffer) in self.upload_buffers.drain(..) {
+                buffer.defer_destroy(&self.device, point);
+            }
             self.device.process_cleanup(u64::MAX);
             raw.destroy_command_pool(self.command_pool, None);
         }
@@ -1863,35 +2181,28 @@ impl Renderer for VulkanRenderer {
     }
 }
 
-impl ImportMem for VulkanRenderer {
-    #[instrument(level = "trace", parent = &self.span, skip(self, data))]
-    #[profiling::function]
-    fn import_memory(
-        &mut self,
-        data: &[u8],
-        format: Fourcc,
-        size: Size<i32, BufferCoord>,
-        flipped: bool,
-    ) -> Result<VulkanTexture, Self::Error> {
+impl VulkanRenderer {
+    fn memory_format(&self, format: Fourcc) -> Option<(&FormatInfo, vk::Extent2D)> {
         if !format::MEM_FORMATS.contains(&format) {
-            return Err(VulkanError::UnsupportedFormat(format));
+            return None;
         }
-        let mapping = format::get_format_mapping(format).ok_or(VulkanError::UnsupportedFormat(format))?;
-        let info = self
-            .formats
-            .get(&format)
+        let info = self.formats.get(&format)?;
+        Some((info, info.optimal_max_extent?))
+    }
+
+    fn create_memory_texture(
+        &mut self,
+        source: Upload<'_>,
+        flipped: bool,
+    ) -> Result<VulkanTexture, VulkanError> {
+        let MemoryLayout { format, size, .. } = source.layout;
+        let (info, max_extent) = self
+            .memory_format(format)
             .ok_or(VulkanError::UnsupportedFormat(format))?;
-        let max_extent = info
-            .optimal_max_extent
-            .ok_or(VulkanError::UnsupportedFormat(format))?;
-        if size.w <= 0 || size.h <= 0 || size.w as u32 > max_extent.width || size.h as u32 > max_extent.height
-        {
+        if size.w as u32 > max_extent.width || size.h as u32 > max_extent.height {
             return Err(VulkanError::UnexpectedSize);
         }
-        let bpp = format::bytes_per_pixel(format).unwrap() as i32;
-        if data.len() < (size.w * size.h * bpp) as usize {
-            return Err(VulkanError::UnexpectedSize);
-        }
+        let mapping = info.mapping;
 
         let (image, memory) = self.create_image(mapping, size, format::mem_texture_usage())?;
         let view = match self.create_image_view(image, mapping.vk, mapping.has_alpha) {
@@ -1915,6 +2226,7 @@ impl ImportMem for VulkanRenderer {
             size,
             has_alpha: mapping.has_alpha,
             y_inverted: flipped,
+            readback: info.optimal_features,
             dmabuf_imported: false,
             dmabuf_fds: Vec::new(),
             writable: true,
@@ -1923,8 +2235,23 @@ impl ImportMem for VulkanRenderer {
             descriptor_sets: Mutex::new(HashMap::new()),
         }));
 
-        self.upload_memory(&texture, data, size.w, Rectangle::from_size(size), true)?;
+        self.upload_memory(&texture, source, &[Rectangle::from_size(size)])?;
         Ok(texture)
+    }
+}
+
+impl ImportMem for VulkanRenderer {
+    #[instrument(level = "trace", parent = &self.span, skip(self, data))]
+    #[profiling::function]
+    fn import_memory(
+        &mut self,
+        data: &[u8],
+        format: Fourcc,
+        size: Size<i32, BufferCoord>,
+        flipped: bool,
+    ) -> Result<VulkanTexture, Self::Error> {
+        let source = Upload::new(data, MemoryLayout::new(format, size, None)?)?;
+        self.create_memory_texture(source, flipped)
     }
 
     #[instrument(level = "trace", parent = &self.span, skip(self, data))]
@@ -1938,26 +2265,18 @@ impl ImportMem for VulkanRenderer {
         if !texture.0.writable {
             return Err(VulkanError::NotWritable);
         }
-        let size = texture.0.size;
-        if region.loc.x < 0
-            || region.loc.y < 0
-            || region.size.w <= 0
-            || region.size.h <= 0
-            || region.loc.x + region.size.w > size.w
-            || region.loc.y + region.size.h > size.h
-        {
-            return Err(VulkanError::OutOfBounds);
-        }
-        let bpp = format::bytes_per_pixel(texture.0.format).unwrap() as i32;
-        if data.len() < (size.w * size.h * bpp) as usize {
-            return Err(VulkanError::UnexpectedSize);
-        }
-
-        self.upload_memory(texture, data, size.w, region, false)
+        check_region(texture.0.size, region)?;
+        let layout = MemoryLayout::new(texture.0.format, texture.0.size, None)?;
+        self.upload_memory(texture, Upload::new(data, layout)?, &[region])
     }
 
     fn mem_formats(&self) -> Box<dyn Iterator<Item = Fourcc>> {
-        Box::new(format::MEM_FORMATS.iter().copied())
+        let formats: SmallVec<[Fourcc; 16]> = format::MEM_FORMATS
+            .iter()
+            .copied()
+            .filter(|&format| self.memory_format(format).is_some())
+            .collect();
+        Box::new(formats.into_iter())
     }
 }
 
@@ -1971,7 +2290,7 @@ impl ImportMemWl for VulkanRenderer {
         surface: Option<&crate::wayland::compositor::SurfaceData>,
         damage: &[Rectangle<i32, BufferCoord>],
     ) -> Result<VulkanTexture, Self::Error> {
-        use crate::wayland::shm::{shm_format_to_fourcc, with_buffer_contents};
+        use crate::wayland::shm::with_buffer_contents;
 
         // Cache the texture in the surface data so subsequent commits only upload damage.
         type CacheMap = HashMap<ContextId<VulkanTexture>, VulkanTexture>;
@@ -1985,84 +2304,26 @@ impl ImportMemWl for VulkanRenderer {
         });
 
         with_buffer_contents(buffer, |ptr, len, data| {
-            let offset = data.offset;
-            let width = data.width;
-            let height = data.height;
-            let stride = data.stride;
-            let fourcc = shm_format_to_fourcc(data.format)
-                .ok_or(VulkanError::UnsupportedWlPixelFormat(data.format))?;
-            if !format::MEM_FORMATS.contains(&fourcc) {
-                return Err(VulkanError::UnsupportedWlPixelFormat(data.format));
-            }
-            let bpp = format::bytes_per_pixel(fourcc).unwrap() as i32;
-            if stride % bpp != 0 {
-                return Err(VulkanError::UnexpectedSize);
-            }
-            assert!((offset + (height - 1) * stride + width * bpp) as usize <= len);
-
-            // SAFETY: the shm handler guarantees ptr..ptr+len is valid while the closure runs.
-            let data = unsafe { std::slice::from_raw_parts(ptr.add(offset as usize), len - offset as usize) };
-            let stride_pixels = stride / bpp;
+            // SAFETY: with_buffer_contents keeps the pool mapped until staging is complete.
+            let source = unsafe { Upload::from_shm(ptr, len, &data) }?;
+            let MemoryLayout { format, size, .. } = source.layout;
 
             let id = self.context_id();
             let existing = surface_lock
                 .as_ref()
                 .and_then(|cache| cache.get(&id).cloned())
-                .filter(|texture| texture.0.size == (width, height).into());
+                .filter(|texture| texture.0.size == size && texture.0.format == format);
 
-            match existing {
-                Some(texture) => {
-                    let full = Rectangle::from_size((width, height).into());
-                    if damage.is_empty() {
-                        self.upload_memory(&texture, data, stride_pixels, full, false)?;
-                    } else {
-                        for rect in damage {
-                            let Some(rect) = rect.intersection(full) else {
-                                continue;
-                            };
-                            self.upload_memory(&texture, data, stride_pixels, rect, false)?;
-                        }
-                    }
-                    Ok(texture)
+            if let Some(texture) = existing {
+                let full = [Rectangle::from_size(size)];
+                self.upload_memory(&texture, source, if damage.is_empty() { &full } else { damage })?;
+                Ok(texture)
+            } else {
+                let texture = self.create_memory_texture(source, false)?;
+                if let Some(cache) = surface_lock.as_mut() {
+                    cache.insert(id, texture.clone());
                 }
-                None => {
-                    let mapping =
-                        format::get_format_mapping(fourcc).ok_or(VulkanError::UnsupportedFormat(fourcc))?;
-                    let size = Size::from((width, height));
-                    let (image, memory) = self.create_image(mapping, size, format::mem_texture_usage())?;
-                    let view = match self.create_image_view(image, mapping.vk, mapping.has_alpha) {
-                        Ok(view) => view,
-                        Err(err) => {
-                            unsafe {
-                                self.device.raw.free_memory(memory, None);
-                                self.device.raw.destroy_image(image, None);
-                            }
-                            return Err(err);
-                        }
-                    };
-                    let texture = VulkanTexture(Arc::new(InnerTexture {
-                        device: self.device.clone(),
-                        image,
-                        view,
-                        memories: vec![memory],
-                        format: fourcc,
-                        vk_format: mapping.vk,
-                        size,
-                        has_alpha: mapping.has_alpha,
-                        y_inverted: false,
-                        dmabuf_imported: false,
-                        dmabuf_fds: Vec::new(),
-                        writable: true,
-                        layout: Mutex::new(vk::ImageLayout::UNDEFINED),
-                        last_use: AtomicU64::new(0),
-                        descriptor_sets: Mutex::new(HashMap::new()),
-                    }));
-                    self.upload_memory(&texture, data, stride_pixels, Rectangle::from_size(size), true)?;
-                    if let Some(cache) = surface_lock.as_mut() {
-                        cache.insert(id, texture.clone());
-                    }
-                    Ok(texture)
-                }
+                Ok(texture)
             }
         })?
     }
@@ -2092,7 +2353,7 @@ impl ImportDma for VulkanRenderer {
         let mapping =
             format::get_format_mapping(format.code).ok_or(VulkanError::UnsupportedFormat(format.code))?;
 
-        let (image, memories) =
+        let (image, memories, readback) =
             self.import_dmabuf_image(dmabuf, format::TEXTURE_USAGE, vk::ImageLayout::UNDEFINED)?;
         let view = match self.create_image_view(image, mapping.vk, mapping.has_alpha) {
             Ok(view) => view,
@@ -2117,6 +2378,7 @@ impl ImportDma for VulkanRenderer {
             size: dmabuf.size(),
             has_alpha: mapping.has_alpha,
             y_inverted: dmabuf.y_inverted(),
+            readback,
             dmabuf_imported: true,
             dmabuf_fds: dup_dmabuf_fds(dmabuf),
             writable: false,
@@ -2161,6 +2423,7 @@ impl crate::backend::renderer::ImportEgl for VulkanRenderer {
     }
 }
 
+#[cfg(feature = "wayland_frontend")]
 impl ImportDmaWl for VulkanRenderer {}
 
 impl Bind<Dmabuf> for VulkanRenderer {
@@ -2181,7 +2444,7 @@ impl Bind<Dmabuf> for VulkanRenderer {
         let mapping =
             format::get_format_mapping(format.code).ok_or(VulkanError::UnsupportedFormat(format.code))?;
 
-        let (image, memories) =
+        let (image, memories, readback) =
             self.import_dmabuf_image(dmabuf, format::render_usage(), vk::ImageLayout::UNDEFINED)?;
         // Render targets are written through an identity view; alpha of X-formats is don't-care.
         let view = match self.create_image_view(image, mapping.vk, true) {
@@ -2205,6 +2468,7 @@ impl Bind<Dmabuf> for VulkanRenderer {
             format: format.code,
             vk_format: mapping.vk,
             size: dmabuf.size(),
+            readback,
             dmabuf_fds: dup_dmabuf_fds(dmabuf),
             transitioned: AtomicBool::new(false),
             last_use: AtomicU64::new(0),
@@ -2280,6 +2544,7 @@ impl Offscreen<VulkanTexture> for VulkanRenderer {
             size,
             has_alpha: mapping.has_alpha,
             y_inverted: false,
+            readback: info.optimal_features,
             dmabuf_imported: false,
             dmabuf_fds: Vec::new(),
             writable: false,
@@ -2288,6 +2553,16 @@ impl Offscreen<VulkanTexture> for VulkanRenderer {
             descriptor_sets: Mutex::new(HashMap::new()),
         })))
     }
+}
+
+struct ReadbackSource<'a> {
+    image: vk::Image,
+    format: Fourcc,
+    features: vk::FormatFeatureFlags,
+    size: Size<i32, BufferCoord>,
+    layout: vk::ImageLayout,
+    flipped: bool,
+    dmabuf_fds: Option<&'a [OwnedFd]>,
 }
 
 impl ExportMem for VulkanRenderer {
@@ -2301,24 +2576,21 @@ impl ExportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<Self::TextureMapping, Self::Error> {
-        let size = Texture::size(target);
-        let src_layout = match &target.0 {
-            TargetInner::Dmabuf { .. } => vk::ImageLayout::GENERAL,
-            TargetInner::Texture { texture, .. } => *texture.0.layout.lock().unwrap(),
+        let buffer = match &target.0 {
+            TargetInner::Texture { texture, .. } => return self.copy_texture(texture, region, format),
+            TargetInner::Dmabuf { buffer, .. } => buffer,
         };
-        let foreign = matches!(&target.0, TargetInner::Dmabuf { .. });
-        let src_fds = target_dmabuf_fds(target);
-        let mapping = self.copy_image_to_memory(
-            target.image(),
-            target.vk_format(),
-            src_layout,
-            foreign,
-            src_fds,
-            size,
-            region,
-            format,
-        )?;
-        target.mark_used(mapping.point);
+        let src = ReadbackSource {
+            image: buffer.image,
+            format: buffer.format,
+            features: buffer.readback,
+            size: buffer.size,
+            layout: vk::ImageLayout::GENERAL,
+            flipped: false,
+            dmabuf_fds: Some(&buffer.dmabuf_fds),
+        };
+        let mapping = self.copy_image_to_memory(src, region, format)?;
+        buffer.mark_used(mapping.point);
         Ok(mapping)
     }
 
@@ -2330,27 +2602,23 @@ impl ExportMem for VulkanRenderer {
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<Self::TextureMapping, Self::Error> {
-        let src_layout = if texture.0.dmabuf_imported {
-            vk::ImageLayout::GENERAL
-        } else {
-            *texture.0.layout.lock().unwrap()
+        let src = ReadbackSource {
+            image: texture.0.image,
+            format: texture.0.format,
+            features: texture.0.readback,
+            size: texture.0.size,
+            layout: *texture.0.layout.lock().unwrap(),
+            flipped: texture.0.y_inverted,
+            dmabuf_fds: texture.0.dmabuf_imported.then_some(&texture.0.dmabuf_fds),
         };
-        let mapping = self.copy_image_to_memory(
-            texture.0.image,
-            texture.0.vk_format,
-            src_layout,
-            texture.0.dmabuf_imported,
-            &texture.0.dmabuf_fds,
-            texture.0.size,
-            region,
-            format,
-        )?;
+        let mapping = self.copy_image_to_memory(src, region, format)?;
         texture.0.mark_used(mapping.point);
         Ok(mapping)
     }
 
-    fn can_read_texture(&mut self, _texture: &VulkanTexture) -> Result<bool, Self::Error> {
-        Ok(true)
+    fn can_read_texture(&mut self, texture: &VulkanTexture) -> Result<bool, Self::Error> {
+        Ok(texture.0.readback.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+            && *texture.0.layout.lock().unwrap() != vk::ImageLayout::UNDEFINED)
     }
 
     #[profiling::function]
@@ -2359,56 +2627,76 @@ impl ExportMem for VulkanRenderer {
         texture_mapping: &'a Self::TextureMapping,
     ) -> Result<&'a [u8], Self::Error> {
         // Wait for the copy to complete before exposing the data.
-        let semaphores = [self.device.timeline];
+        let device = &texture_mapping.device;
+        let semaphores = [device.timeline];
         let points = [texture_mapping.point];
         let wait_info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&points);
-        unsafe { self.device.raw.wait_semaphores(&wait_info, u64::MAX) }?;
+        unsafe { device.raw.wait_semaphores(&wait_info, u64::MAX) }?;
 
-        let bpp = format::bytes_per_pixel(texture_mapping.format).unwrap();
-        let len = texture_mapping.size.w as usize * texture_mapping.size.h as usize * bpp;
-        // SAFETY: the buffer was created with at least `len` bytes and the copy completed.
-        Ok(unsafe { std::slice::from_raw_parts(texture_mapping.ptr as *const u8, len) })
+        let ptr = texture_mapping.ptr.cast::<u8>();
+        let layout = texture_mapping.layout;
+        if let Some(once) = &texture_mapping.opaque_alpha {
+            once.call_once(|| {
+                // SAFETY: the copy completed, and Once excludes all other readers until this
+                // finishes, including repeated maps while a previous slice is still live.
+                let data = unsafe { std::slice::from_raw_parts_mut(ptr, layout.len) };
+                format::fill_opaque_alpha(layout.format, data);
+            });
+        }
+        // SAFETY: allocation and slice use the same checked length. No further writes occur.
+        Ok(unsafe { std::slice::from_raw_parts(ptr, layout.len) })
     }
 }
 
 impl VulkanRenderer {
     /// Copies a region of an image into a new host-visible buffer, converting formats via a
     /// blit through a temporary image if necessary.
-    #[allow(clippy::too_many_arguments)]
     fn copy_image_to_memory(
         &mut self,
-        src_image: vk::Image,
-        src_format: vk::Format,
-        src_layout: vk::ImageLayout,
-        src_foreign: bool,
-        src_fds: &[OwnedFd],
-        src_size: Size<i32, BufferCoord>,
+        src: ReadbackSource<'_>,
         region: Rectangle<i32, BufferCoord>,
         format: Fourcc,
     ) -> Result<VulkanTextureMapping, VulkanError> {
-        let dst_mapping = format::get_format_mapping(format).ok_or(VulkanError::UnsupportedFormat(format))?;
-        if region.loc.x < 0
-            || region.loc.y < 0
-            || region.size.w <= 0
-            || region.size.h <= 0
-            || region.loc.x + region.size.w > src_size.w
-            || region.loc.y + region.size.h > src_size.h
+        check_region(src.size, region)?;
+        if !src.features.contains(vk::FormatFeatureFlags::TRANSFER_SRC)
+            || src.layout == vk::ImageLayout::UNDEFINED
         {
-            return Err(VulkanError::OutOfBounds);
+            return Err(VulkanError::UnsupportedFormat(src.format));
         }
-
-        let bpp = format::bytes_per_pixel(format).ok_or(VulkanError::UnsupportedFormat(format))? as u64;
-        let buffer_size = region.size.w as u64 * region.size.h as u64 * bpp;
+        let src_mapping =
+            format::get_format_mapping(src.format).ok_or(VulkanError::UnsupportedFormat(src.format))?;
+        let dst = self
+            .formats
+            .get(&format)
+            .ok_or(VulkanError::UnsupportedFormat(format))?;
+        let dst_mapping = dst.mapping;
+        let needs_convert = dst_mapping.vk != src_mapping.vk;
+        if needs_convert {
+            if !src.features.contains(vk::FormatFeatureFlags::BLIT_SRC) {
+                return Err(VulkanError::UnsupportedFormat(src.format));
+            }
+            let limit = dst
+                .blit_dst_max_extent
+                .ok_or(VulkanError::UnsupportedFormat(format))?;
+            if region.size.w as u32 > limit.width || region.size.h as u32 > limit.height {
+                return Err(VulkanError::UnexpectedSize);
+            }
+        }
+        let src_image = src.image;
+        let state = TransferState {
+            layout: src.layout,
+            foreign: src.dmabuf_fds.is_some(),
+        };
+        let src_fds = src.dmabuf_fds.unwrap_or_default();
+        let layout = MemoryLayout::new(format, region.size, None)?;
         let (buffer, memory, ptr) =
-            self.create_host_buffer(buffer_size, vk::BufferUsageFlags::TRANSFER_DST)?;
+            self.create_host_buffer(layout.len as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
 
-        // If the format differs, blit through a temporary image to convert.
-        let needs_convert = dst_mapping.vk != src_format;
+        // Same-format transfers must preserve even non-normalized and out-of-range half-floats.
         let temp = if needs_convert {
-            let temp_usage = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
-            match self.create_image(dst_mapping, region.size, temp_usage) {
+            match self.create_image(dst_mapping, region.size, format::transfer_usage()) {
                 Ok(temp) => Some(temp),
                 Err(err) => {
                     unsafe {
@@ -2432,37 +2720,8 @@ impl VulkanRenderer {
         let result = self.submit_one_shot(
             |raw, cb| {
                 unsafe {
-                    // Make the source readable for transfer.
-                    if src_foreign {
-                        let barriers = [foreign_barrier(
-                            queue_family,
-                            true,
-                            src_image,
-                            vk::ImageLayout::GENERAL,
-                            vk::ImageLayout::GENERAL,
-                            vk::PipelineStageFlags2::TRANSFER,
-                            vk::AccessFlags2::TRANSFER_READ,
-                        )];
-                        let dependency = vk::DependencyInfo::default().image_memory_barriers(&barriers);
-                        raw.cmd_pipeline_barrier2(cb, &dependency);
-                    } else if src_layout != vk::ImageLayout::GENERAL {
-                        image_barrier(
-                            raw,
-                            cb,
-                            src_image,
-                            src_layout,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            vk::PipelineStageFlags2::ALL_COMMANDS,
-                            vk::AccessFlags2::MEMORY_WRITE,
-                            vk::PipelineStageFlags2::TRANSFER,
-                            vk::AccessFlags2::TRANSFER_READ,
-                        );
-                    }
-                    let src_transfer_layout = if src_foreign || src_layout == vk::ImageLayout::GENERAL {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL
-                    };
+                    transfer_prepare(raw, cb, queue_family, src_image, &state, false);
+                    let src_transfer_layout = state.transfer_layout(false);
 
                     let (copy_src_image, copy_src_layout, copy_region) = if let Some((temp_image, _)) = temp {
                         // Blit (with format conversion) into the temporary image.
@@ -2557,33 +2816,14 @@ impl VulkanRenderer {
                             depth: 1,
                         });
                     raw.cmd_copy_image_to_buffer(cb, copy_src_image, copy_src_layout, buffer, &[copy]);
+                    let host_read = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::HOST)
+                        .dst_access_mask(vk::AccessFlags2::HOST_READ)];
+                    raw.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&host_read));
 
-                    // Restore the source image state.
-                    if src_foreign {
-                        let barriers = [foreign_barrier(
-                            queue_family,
-                            false,
-                            src_image,
-                            vk::ImageLayout::GENERAL,
-                            vk::ImageLayout::GENERAL,
-                            vk::PipelineStageFlags2::TRANSFER,
-                            vk::AccessFlags2::TRANSFER_READ,
-                        )];
-                        let dependency = vk::DependencyInfo::default().image_memory_barriers(&barriers);
-                        raw.cmd_pipeline_barrier2(cb, &dependency);
-                    } else if src_layout != vk::ImageLayout::GENERAL {
-                        image_barrier(
-                            raw,
-                            cb,
-                            src_image,
-                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                            src_layout,
-                            vk::PipelineStageFlags2::TRANSFER,
-                            vk::AccessFlags2::TRANSFER_READ,
-                            vk::PipelineStageFlags2::ALL_COMMANDS,
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        );
-                    }
+                    transfer_restore(raw, cb, queue_family, src_image, &state, false);
                 }
                 Ok(())
             },
@@ -2618,13 +2858,23 @@ impl VulkanRenderer {
             }
         }
 
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        {
+            let mut reads = super::utils::buffer_read::BufferReadSet::default();
+            reads.capture();
+            if !reads.is_empty() {
+                reads.publish(&SyncPoint::from(fence));
+            }
+        }
+
         Ok(VulkanTextureMapping {
             device: self.device.clone(),
             buffer,
             memory,
             ptr,
-            format,
-            size: region.size,
+            layout,
+            flipped: src.flipped,
+            opaque_alpha: (!src_mapping.has_alpha && dst_mapping.has_alpha).then(std::sync::Once::new),
             point,
         })
     }
@@ -2762,7 +3012,14 @@ impl Blit for VulkanRenderer {
                 *layout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
             }
         }
-        Ok(SyncPoint::from(fence))
+        let sync = SyncPoint::from(fence);
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        {
+            let mut reads = super::utils::buffer_read::BufferReadSet::default();
+            reads.capture();
+            reads.publish(&sync);
+        }
+        Ok(sync)
     }
 }
 
@@ -2896,107 +3153,5 @@ pub(super) unsafe fn transfer_restore(
                 );
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::renderer::Frame;
-    use crate::backend::vulkan::Instance;
-
-    fn create_test_renderer() -> VulkanRenderer {
-        let instance = Instance::new(Version::VERSION_1_3, None).expect("Vulkan instance");
-        let device = PhysicalDevice::enumerate(&instance)
-            .expect("enumerate Vulkan devices")
-            .next()
-            .expect("no Vulkan device");
-        eprintln!("Testing on {:?}", device.name());
-        VulkanRenderer::new(&device).expect("Vulkan renderer")
-    }
-
-    #[test]
-    fn descriptor_pools_reused_across_frames() {
-        let mut renderer = create_test_renderer();
-
-        let size: Size<i32, BufferCoord> = Size::from((64, 64));
-        let output_size: Size<i32, Physical> = Size::from((64, 64));
-        let full = Rectangle::from_size(output_size);
-
-        let mut offscreen = renderer
-            .create_buffer(Fourcc::Abgr8888, size)
-            .expect("create offscreen buffer");
-        let src_pixels = vec![255u8; 16 * 16 * 4];
-        let src_tex = renderer
-            .import_memory(&src_pixels, Fourcc::Abgr8888, (16, 16).into(), false)
-            .expect("import source texture");
-
-        let shader = "\
-            #version 450\n\
-            layout(set = 0, binding = 0) uniform sampler2D tex;\n\
-            layout(location = 0) in vec2 v_coords;\n\
-            layout(location = 0) out vec4 out_color;\n\
-            void main() { out_color = texture(tex, v_coords); }\n";
-        let program = renderer
-            .compile_custom_pixel_shader(shader, &[], &["tex"])
-            .expect("compile custom shader");
-
-        for _ in 0..=DESCRIPTOR_POOL_SIZE {
-            let mut target = renderer.bind(&mut offscreen).expect("bind offscreen");
-            let mut frame = renderer
-                .render(&mut target, output_size, Transform::Normal)
-                .expect("begin frame");
-            frame
-                .render_texture_from_to(
-                    &src_tex,
-                    Rectangle::from_size((16.0, 16.0).into()),
-                    full,
-                    &[full],
-                    &[],
-                    Transform::Normal,
-                    1.0,
-                )
-                .expect("draw texture");
-            frame
-                .render_custom(&program, full, &[full], &[], &[("tex", &src_tex)], 1.0)
-                .expect("draw custom");
-            frame
-                .finish()
-                .expect("finish frame")
-                .wait()
-                .expect("wait for frame");
-        }
-
-        renderer.cleanup();
-        let pools = renderer.device.descriptor_pools.lock().unwrap();
-        assert_eq!(pools.len(), 1);
-        assert_eq!(pools[0].allocated, 1);
-    }
-
-    #[test]
-    fn descriptor_pools_reclaim_empty_after_burst() {
-        let renderer = create_test_renderer();
-
-        let count = DESCRIPTOR_POOL_SIZE as usize + 16;
-        let allocated: Vec<_> = (0..count)
-            .map(|_| {
-                renderer
-                    .device
-                    .allocate_descriptor_set(renderer.ds_layout)
-                    .expect("allocate descriptor set")
-            })
-            .collect();
-        assert_eq!(renderer.device.descriptor_pools.lock().unwrap().len(), 2);
-
-        let cleanup_items: Vec<_> = allocated
-            .into_iter()
-            .map(|(pool, set)| CleanupItem::DescriptorSet(pool, set))
-            .collect();
-        renderer.device.defer_destroy(0, cleanup_items);
-        renderer.device.process_cleanup(0);
-
-        let pools = renderer.device.descriptor_pools.lock().unwrap();
-        assert_eq!(pools.len(), 1);
-        assert_eq!(pools[0].allocated, 0);
     }
 }

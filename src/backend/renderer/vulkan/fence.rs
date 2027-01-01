@@ -8,7 +8,7 @@ use std::{
 use ash::vk;
 
 use super::{CleanupItem, Device};
-use crate::backend::renderer::sync::{Fence, Interrupted};
+use crate::backend::renderer::sync::{Fence, Interrupted, failed_wait};
 
 /// A fence tracking a point on the internal timeline semaphore of a
 /// [`VulkanRenderer`](super::VulkanRenderer) submission.
@@ -57,8 +57,9 @@ impl Drop for VulkanFence {
 impl Fence for VulkanFence {
     fn is_signaled(&self) -> bool {
         unsafe { self.device.raw.get_semaphore_counter_value(self.device.timeline) }
-            .map(|value| value >= self.point)
-            .unwrap_or(true)
+            // A failed query provides no completion guarantee. In particular, read
+            // dependencies must still be exported or waited for on this path.
+            .is_ok_and(|value| value >= self.point)
     }
 
     fn wait(&self) -> Result<(), Interrupted> {
@@ -67,10 +68,7 @@ impl Fence for VulkanFence {
         let wait_info = vk::SemaphoreWaitInfo::default()
             .semaphores(&semaphores)
             .values(&points);
-        unsafe { self.device.raw.wait_semaphores(&wait_info, u64::MAX) }.map_err(|err| {
-            tracing::warn!(?err, "Waiting for vulkan fence failed");
-            Interrupted
-        })
+        unsafe { self.device.raw.wait_semaphores(&wait_info, u64::MAX) }.map_err(failed_wait)
     }
 
     fn is_exportable(&self) -> bool {
@@ -107,3 +105,7 @@ impl Fence for VulkanFence {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "fence_tests.rs"]
+mod tests;

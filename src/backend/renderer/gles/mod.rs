@@ -25,6 +25,9 @@ use tracing::{Level, debug, error, info, info_span, instrument, span, span::Ente
 pub mod element;
 mod error;
 pub mod format;
+mod framebuffer;
+#[cfg(test)]
+mod memory_tests;
 pub mod profiler;
 mod shaders;
 mod texture;
@@ -33,6 +36,7 @@ mod version;
 
 pub use error::*;
 use format::*;
+use framebuffer::{GlesFramebuffer, GlesFramebufferCache};
 pub use shaders::*;
 pub use texture::*;
 pub use uniform::*;
@@ -80,7 +84,6 @@ pub mod ffi {
 
 enum CleanupResource {
     Texture(ffi::types::GLuint),
-    FramebufferObject(ffi::types::GLuint),
     RenderbufferObject(ffi::types::GLuint),
     EGLImage(EGLImage),
     Mapping(ffi::types::GLuint, *const std::ffi::c_void),
@@ -95,14 +98,12 @@ struct GlesBufferInner {
     image: EGLImage,
     rbo: ffi::types::GLuint,
     fbo: ffi::types::GLuint,
+    _framebuffer: Rc<GlesFramebuffer>,
     destruction_callback_sender: Sender<CleanupResource>,
 }
 
 impl Drop for GlesBufferInner {
     fn drop(&mut self) {
-        let _ = self
-            .destruction_callback_sender
-            .send(CleanupResource::FramebufferObject(self.fbo));
         let _ = self
             .destruction_callback_sender
             .send(CleanupResource::RenderbufferObject(self.rbo));
@@ -177,11 +178,12 @@ enum GlesTargetInternal<'a> {
         texture: GlesTexture,
         sync_lock: RwLockWriteGuard<'a, TextureSync>,
         fbo: ffi::types::GLuint,
-        destruction_callback_sender: Sender<CleanupResource>,
+        _framebuffer: Rc<GlesFramebuffer>,
     },
     Renderbuffer {
         buf: &'a mut GlesRenderbuffer,
         fbo: ffi::types::GLuint,
+        _framebuffer: Rc<GlesFramebuffer>,
     },
 }
 
@@ -261,27 +263,6 @@ impl GlesTargetInternal<'_> {
     }
 }
 
-impl Drop for GlesTargetInternal<'_> {
-    fn drop(&mut self) {
-        match self {
-            GlesTargetInternal::Texture {
-                fbo,
-                destruction_callback_sender,
-                ..
-            } => {
-                let _ = destruction_callback_sender.send(CleanupResource::FramebufferObject(*fbo));
-            }
-            GlesTargetInternal::Renderbuffer { buf, fbo, .. } => {
-                let _ = buf
-                    .0
-                    .destruction_callback_sender
-                    .send(CleanupResource::FramebufferObject(*fbo));
-            }
-            _ => {}
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 /// Capabilities of the [`GlesRenderer`]
 pub enum Capability {
@@ -355,9 +336,6 @@ impl GlesCleanup {
                 CleanupResource::EGLImage(image) => unsafe {
                     ffi_egl::DestroyImageKHR(**egl.display().get_display_handle(), image);
                 },
-                CleanupResource::FramebufferObject(fbo) => unsafe {
-                    gl.DeleteFramebuffers(1, &fbo);
-                },
                 CleanupResource::RenderbufferObject(rbo) => unsafe {
                     gl.DeleteRenderbuffers(1, &rbo);
                 },
@@ -410,6 +388,9 @@ pub struct GlesRenderer {
 
     // caches
     buffers: Vec<GlesBuffer>,
+    texture_framebuffers: GlesFramebufferCache,
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    failed_read_buffers: super::utils::buffer_read::BufferReadSet,
     dmabuf_cache: HashMap<WeakDmabuf, GlesTexture>,
     vbos: [ffi::types::GLuint; 2],
     vertices: Vec<f32>,
@@ -442,6 +423,8 @@ pub struct GlesFrame<'frame, 'buffer> {
     size: Size<i32, Physical>,
     tex_program_override: Option<(GlesTexProgram, Vec<Uniform<'static>>)>,
     finished: AtomicBool,
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    read_buffers: super::utils::buffer_read::BufferReadSet,
 
     span: EnteredSpan,
 
@@ -753,6 +736,9 @@ impl GlesRenderer {
             max_filter: TextureFilter::Linear,
 
             buffers: Vec::new(),
+            texture_framebuffers: GlesFramebufferCache::default(),
+            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+            failed_read_buffers: Default::default(),
             dmabuf_cache: std::collections::HashMap::new(),
             vertices: Vec::with_capacity(6 * 16),
             non_opaque_damage: Vec::with_capacity(16),
@@ -774,50 +760,16 @@ impl GlesRenderer {
             self.egl.make_current()?;
         }
 
-        let bind = || {
+        let mut bind = || {
             let mut sync_lock = texture.0.sync.write().unwrap();
-            let mut fbo = 0;
-            unsafe {
-                sync_lock.wait_for_all(&self.gl);
-                self.gl.GenFramebuffers(1, &mut fbo as *mut _);
-                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
-
-                // glFramebufferTexture2D only accepts FRAMEBUFFER on GLES 2.0,
-                // READ_FRAMEBUFFER and DRAW_FRAMEBUFFER need GLES 3.0 and higher.
-                // FRAMEBUFFER equals DRAW_FRAMEBUFFER on GLES 3.0, so the extra
-                // READ attach below keeps the blit read path covered.
-                self.gl.FramebufferTexture2D(
-                    ffi::FRAMEBUFFER,
-                    ffi::COLOR_ATTACHMENT0,
-                    ffi::TEXTURE_2D,
-                    texture.0.texture,
-                    0,
-                );
-
-                if self.gl_version >= version::GLES_3_0 {
-                    self.gl.FramebufferTexture2D(
-                        ffi::READ_FRAMEBUFFER,
-                        ffi::COLOR_ATTACHMENT0,
-                        ffi::TEXTURE_2D,
-                        texture.0.texture,
-                        0,
-                    );
-                }
-
-                let status = self.gl.CheckFramebufferStatus(ffi::FRAMEBUFFER);
-                self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
-
-                if status != ffi::FRAMEBUFFER_COMPLETE {
-                    self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
-                    return Err(GlesError::FramebufferBindingError);
-                }
-            }
+            sync_lock.wait_for_all(&self.gl, self.egl.command_stream_id());
+            let framebuffer = self.texture_framebuffers.bind_texture(&self.gl, texture)?;
 
             Ok(GlesTarget(GlesTargetInternal::Texture {
                 texture: texture.clone(),
                 sync_lock,
-                destruction_callback_sender: self.gles_cleanup().sender.clone(),
-                fbo,
+                fbo: framebuffer.fbo,
+                _framebuffer: framebuffer,
             }))
         };
 
@@ -845,8 +797,19 @@ impl GlesRenderer {
 
     #[profiling::function]
     fn cleanup(&mut self) -> Result<(), GlesError> {
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        if !self.failed_read_buffers.is_empty() {
+            // A temporarily unavailable context may have prevented an earlier frame from
+            // publishing completion. Recover those retained references on the next cleanup.
+            unsafe {
+                self.egl.make_current()?;
+                self.gl.Finish();
+            }
+            self.failed_read_buffers.clear_completed();
+        }
         self.dmabuf_cache.retain(|entry, _tex| !entry.is_gone());
         self.buffers.retain(|buffer| !buffer.0.dmabuf.is_gone());
+        self.texture_framebuffers.cleanup(&self.egl, &self.gl)?;
         self.gles_cleanup().cleanup(&self.egl, &self.gl)?;
         Ok(())
     }
@@ -863,7 +826,16 @@ impl GlesRenderer {
 
     fn export_sync_point(&self) -> Option<SyncPoint> {
         if self.capabilities.contains(&Capability::ExportFence) {
-            if let Ok(fence) = EGLFence::create(self.egl.display()) {
+            // llvmpipe can advertise EGL_ANDROID_native_fence_sync, yet exporting its
+            // pending native fences can crash while other contexts draw. Keep
+            // ordinary EGL synchronization on software renderers; fd consumers already
+            // fall back to waiting when export is unavailable. Hardware stays asynchronous.
+            let fence = if self.is_software {
+                EGLFence::create_non_native(self.egl.display())
+            } else {
+                EGLFence::create(self.egl.display())
+            };
+            if let Ok(fence) = fence {
                 unsafe {
                     self.gl.Flush();
                 }
@@ -954,6 +926,7 @@ impl ImportMemWl for GlesRenderer {
                         // new texture, upload in full
                         upload_full = true;
                         let new = Arc::new(GlesTextureInternal {
+                            identity: Arc::new(()),
                             texture: tex,
                             sync: RwLock::default(),
                             format: Some(internal_format),
@@ -973,7 +946,7 @@ impl ImportMemWl for GlesRenderer {
 
             let mut sync_lock = texture.0.sync.write().unwrap();
             unsafe {
-                sync_lock.wait_for_all(&self.gl);
+                sync_lock.wait_for_all(&self.gl, self.egl.command_stream_id());
                 self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
                 self.gl
                     .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
@@ -1021,7 +994,7 @@ impl ImportMemWl for GlesRenderer {
                 self.gl.BindTexture(ffi::TEXTURE_2D, 0);
 
                 if self.capabilities.contains(&Capability::Fencing) {
-                    sync_lock.update_write(&self.gl);
+                    sync_lock.update_write(&self.gl, self.egl.command_stream_id());
                 } else if self.egl.is_shared() {
                     self.gl.Finish();
                 }
@@ -1051,6 +1024,17 @@ const SUPPORTED_MEM_FORMATS_3: &[Fourcc] = &[
     Fourcc::Xbgr16161616f,
 ];
 
+fn packed_buffer_len(size: Size<i32, BufferCoord>, bytes_per_pixel: usize) -> Result<usize, GlesError> {
+    if size.w <= 0 || size.h <= 0 {
+        return Err(GlesError::UnexpectedSize);
+    }
+    (size.w as usize)
+        .checked_mul(size.h as usize)
+        .and_then(|pixels| pixels.checked_mul(bytes_per_pixel))
+        .filter(|len| *len <= isize::MAX as usize)
+        .ok_or(GlesError::UnexpectedSize)
+}
+
 impl ImportMem for GlesRenderer {
     #[instrument(level = "trace", parent = &self.span, skip(self))]
     #[profiling::function]
@@ -1061,10 +1045,8 @@ impl ImportMem for GlesRenderer {
         size: Size<i32, BufferCoord>,
         flipped: bool,
     ) -> Result<GlesTexture, GlesError> {
-        if data.len()
-            < (size.w * size.h) as usize
-                * (get_bpp(format).ok_or(GlesError::UnsupportedPixelFormat(format))? / 8)
-        {
+        let bpp = get_bpp(format).ok_or(GlesError::UnsupportedPixelFormat(format))? / 8;
+        if data.len() < packed_buffer_len(size, bpp)? {
             return Err(GlesError::UnexpectedSize);
         }
 
@@ -1115,7 +1097,9 @@ impl ImportMem for GlesRenderer {
 
             let mut sync = RwLock::<TextureSync>::default();
             if self.capabilities.contains(&Capability::Fencing) {
-                sync.get_mut().unwrap().update_write(&self.gl);
+                sync.get_mut()
+                    .unwrap()
+                    .update_write(&self.gl, self.egl.command_stream_id());
             } else if self.egl.is_shared() {
                 unsafe {
                     self.gl.Finish();
@@ -1124,6 +1108,7 @@ impl ImportMem for GlesRenderer {
 
             // new texture, upload in full
             GlesTextureInternal {
+                identity: Arc::new(()),
                 texture: tex,
                 sync,
                 format: Some(internal),
@@ -1156,22 +1141,41 @@ impl ImportMem for GlesRenderer {
         let (read_format, type_) = gl_read_for_internal(texture.0.format.expect("We check that before"))
             .ok_or(GlesError::UnknownPixelFormat)?;
 
-        if data.len()
-            < (region.size.w * region.size.h) as usize
-                * (gl_bpp(read_format, type_).ok_or(GlesError::UnknownPixelFormat)? / 8)
+        let bpp = gl_bpp(read_format, type_).ok_or(GlesError::UnknownPixelFormat)? / 8;
+        // update_memory reads a rectangle from a full-size image using UNPACK_ROW_LENGTH
+        // and UNPACK_SKIP_*. A tightly packed region does not satisfy that contract.
+        if data.len() < packed_buffer_len(texture.size(), bpp)?
+            || region.loc.x < 0
+            || region.loc.y < 0
+            || region.size.w < 0
+            || region.size.h < 0
+            || region
+                .loc
+                .x
+                .checked_add(region.size.w)
+                .is_none_or(|end| end > texture.size().w)
+            || region
+                .loc
+                .y
+                .checked_add(region.size.h)
+                .is_none_or(|end| end > texture.size().h)
         {
             return Err(GlesError::UnexpectedSize);
+        }
+        if region.size.is_empty() {
+            return Ok(());
         }
 
         let mut sync_lock = texture.0.sync.write().unwrap();
         unsafe {
             self.egl.make_current()?;
-            sync_lock.wait_for_all(&self.gl);
+            sync_lock.wait_for_all(&self.gl, self.egl.command_stream_id());
             self.gl.BindTexture(ffi::TEXTURE_2D, texture.0.texture);
             self.gl
                 .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_S, ffi::CLAMP_TO_EDGE as i32);
             self.gl
                 .TexParameteri(ffi::TEXTURE_2D, ffi::TEXTURE_WRAP_T, ffi::CLAMP_TO_EDGE as i32);
+            self.gl.PixelStorei(ffi::UNPACK_ALIGNMENT, 1);
             self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, texture.0.size.w);
             self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, region.loc.x);
             self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, region.loc.y);
@@ -1189,10 +1193,11 @@ impl ImportMem for GlesRenderer {
             self.gl.PixelStorei(ffi::UNPACK_ROW_LENGTH, 0);
             self.gl.PixelStorei(ffi::UNPACK_SKIP_PIXELS, 0);
             self.gl.PixelStorei(ffi::UNPACK_SKIP_ROWS, 0);
+            self.gl.PixelStorei(ffi::UNPACK_ALIGNMENT, 4);
             self.gl.BindTexture(ffi::TEXTURE_2D, 0);
 
             if self.capabilities.contains(&Capability::Fencing) {
-                sync_lock.update_write(&self.gl);
+                sync_lock.update_write(&self.gl, self.egl.command_stream_id());
             } else if self.egl.is_shared() {
                 self.gl.Finish();
             }
@@ -1265,6 +1270,7 @@ impl ImportEgl for GlesRenderer {
         let tex = self.import_egl_image(egl.image(0).unwrap(), egl.format == EGLFormat::External, None)?;
 
         let texture = GlesTexture(Arc::new(GlesTextureInternal {
+            identity: Arc::new(()),
             texture: tex,
             sync: RwLock::default(),
             format: match egl.format {
@@ -1319,6 +1325,7 @@ impl ImportDma for GlesRenderer {
                 .unwrap_or(ffi::RGBA8);
             let has_alpha = has_alpha(buffer.format().code);
             let texture = GlesTexture(Arc::new(GlesTextureInternal {
+                identity: Arc::new(()),
                 texture: tex,
                 sync: RwLock::default(),
                 format: Some(format),
@@ -1411,20 +1418,25 @@ impl ExportMem for GlesRenderer {
         let (_, format, layout) = fourcc_to_gl_formats(fourcc).ok_or(GlesError::UnknownPixelFormat)?;
         let bpp = gl_bpp(format, layout).ok_or(GlesError::UnsupportedPixelLayout)? / 8;
 
+        let len = packed_buffer_len(region.size, bpp)?;
         let mut pbo = 0;
         let err = unsafe {
             self.gl.GetError(); // clear errors
             self.gl.GenBuffers(1, &mut pbo);
             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, pbo);
-            let size = (region.size.w * region.size.h * bpp as i32) as isize;
-            self.gl
-                .BufferData(ffi::PIXEL_PACK_BUFFER, size, ptr::null(), ffi::STREAM_DRAW);
+            self.gl.BufferData(
+                ffi::PIXEL_PACK_BUFFER,
+                len as isize,
+                ptr::null(),
+                ffi::STREAM_DRAW,
+            );
             self.gl
                 .ReadBuffer(if matches!(target.0, GlesTargetInternal::Surface { .. }) {
                     ffi::BACK
                 } else {
                     ffi::COLOR_ATTACHMENT0
                 });
+            self.gl.PixelStorei(ffi::PACK_ALIGNMENT, 1);
             self.gl.ReadPixels(
                 region.loc.x,
                 region.loc.y,
@@ -1434,10 +1446,25 @@ impl ExportMem for GlesRenderer {
                 layout,
                 ptr::null_mut(),
             );
+            self.gl.PixelStorei(ffi::PACK_ALIGNMENT, 4);
             self.gl.ReadBuffer(ffi::NONE);
             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, 0);
             self.gl.GetError()
         };
+
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        {
+            let mut reads = super::utils::buffer_read::BufferReadSet::default();
+            reads.capture();
+            if !reads.is_empty() {
+                if let Some(sync) = self.export_sync_point() {
+                    reads.publish(&sync);
+                } else {
+                    unsafe { self.gl.Finish() };
+                    reads.clear_completed();
+                }
+            }
+        }
 
         match err {
             ffi::NO_ERROR => Ok(GlesMapping {
@@ -1479,6 +1506,7 @@ impl ExportMem for GlesRenderer {
 
         let (_, format, layout) = fourcc_to_gl_formats(fourcc).ok_or(GlesError::UnknownPixelFormat)?;
         let bpp = gl_bpp(format, layout).expect("We check the format before") / 8;
+        let len = packed_buffer_len(region.size, bpp)?;
 
         let err = unsafe {
             self.gl.GetError(); // clear errors
@@ -1486,11 +1514,12 @@ impl ExportMem for GlesRenderer {
             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, pbo);
             self.gl.BufferData(
                 ffi::PIXEL_PACK_BUFFER,
-                (region.size.w * region.size.h * bpp as i32) as isize,
+                len as isize,
                 ptr::null(),
                 ffi::STREAM_DRAW,
             );
             self.gl.ReadBuffer(ffi::COLOR_ATTACHMENT0);
+            self.gl.PixelStorei(ffi::PACK_ALIGNMENT, 1);
             self.gl.ReadPixels(
                 region.loc.x,
                 region.loc.y,
@@ -1500,10 +1529,25 @@ impl ExportMem for GlesRenderer {
                 layout,
                 ptr::null_mut(),
             );
+            self.gl.PixelStorei(ffi::PACK_ALIGNMENT, 4);
             self.gl.ReadBuffer(ffi::NONE);
             self.gl.BindBuffer(ffi::PIXEL_PACK_BUFFER, 0);
             self.gl.GetError()
         };
+
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        {
+            let mut reads = super::utils::buffer_read::BufferReadSet::default();
+            reads.capture();
+            if !reads.is_empty() {
+                if let Some(sync) = self.export_sync_point() {
+                    reads.publish(&sync);
+                } else {
+                    unsafe { self.gl.Finish() };
+                    reads.clear_completed();
+                }
+            }
+        }
 
         match err {
             ffi::NO_ERROR => Ok(GlesMapping {
@@ -1536,8 +1580,10 @@ impl ExportMem for GlesRenderer {
             self.egl.make_current()?;
         }
 
-        let size = texture_mapping.size();
-        let len = size.w * size.h * 4;
+        let bpp = gl_bpp(texture_mapping.format, texture_mapping.layout)
+            .ok_or(GlesError::UnsupportedPixelLayout)?
+            / 8;
+        let len = packed_buffer_len(texture_mapping.size(), bpp)?;
 
         let mapping_ptr = texture_mapping.mapping.load(Ordering::SeqCst);
         let ptr = if mapping_ptr.is_null() {
@@ -1559,7 +1605,7 @@ impl ExportMem for GlesRenderer {
             mapping_ptr
         };
 
-        unsafe { Ok(slice::from_raw_parts(ptr as *const u8, len as usize)) }
+        unsafe { Ok(slice::from_raw_parts(ptr as *const u8, len)) }
     }
 }
 
@@ -1617,8 +1663,8 @@ impl Bind<Dmabuf> for GlesRenderer {
                             .EGLImageTargetRenderbufferStorageOES(ffi::RENDERBUFFER, image);
                         self.gl.BindRenderbuffer(ffi::RENDERBUFFER, 0);
 
-                        let mut fbo = 0;
-                        self.gl.GenFramebuffers(1, &mut fbo as *mut _);
+                        let framebuffer = self.texture_framebuffers.create(&self.gl);
+                        let fbo = framebuffer.fbo;
                         self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
                         self.gl.FramebufferRenderbuffer(
                             ffi::FRAMEBUFFER,
@@ -1630,7 +1676,7 @@ impl Bind<Dmabuf> for GlesRenderer {
                         self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
 
                         if status != ffi::FRAMEBUFFER_COMPLETE {
-                            self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
+                            drop(framebuffer);
                             self.gl.DeleteRenderbuffers(1, &mut rbo as *mut _);
                             ffi_egl::DestroyImageKHR(**self.egl.display().get_display_handle(), image);
                             return Err(GlesError::FramebufferBindingError);
@@ -1640,6 +1686,7 @@ impl Bind<Dmabuf> for GlesRenderer {
                             image,
                             rbo,
                             fbo,
+                            _framebuffer: framebuffer,
                             destruction_callback_sender: self.gles_cleanup().sender.clone(),
                         }));
 
@@ -1676,10 +1723,10 @@ impl Bind<GlesRenderbuffer> for GlesRenderer {
             self.egl.make_current()?;
         }
 
-        let bind = |renderbuffer: &'a mut GlesRenderbuffer| {
-            let mut fbo = 0;
+        let mut bind = |renderbuffer: &'a mut GlesRenderbuffer| {
+            let framebuffer = self.texture_framebuffers.create(&self.gl);
+            let fbo = framebuffer.fbo;
             unsafe {
-                self.gl.GenFramebuffers(1, &mut fbo as *mut _);
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, fbo);
                 self.gl.BindRenderbuffer(ffi::RENDERBUFFER, renderbuffer.0.rbo);
                 self.gl.FramebufferRenderbuffer(
@@ -1693,7 +1740,6 @@ impl Bind<GlesRenderbuffer> for GlesRenderer {
                 self.gl.BindRenderbuffer(ffi::RENDERBUFFER, 0);
 
                 if status != ffi::FRAMEBUFFER_COMPLETE {
-                    self.gl.DeleteFramebuffers(1, &mut fbo as *mut _);
                     return Err(GlesError::FramebufferBindingError);
                 }
             }
@@ -1701,6 +1747,7 @@ impl Bind<GlesRenderbuffer> for GlesRenderer {
             Ok(GlesTarget(GlesTargetInternal::Renderbuffer {
                 buf: renderbuffer,
                 fbo,
+                _framebuffer: framebuffer,
             }))
         };
 
@@ -1899,6 +1946,14 @@ impl Blit for GlesRenderer {
 
         let errno = unsafe {
             while self.gl.GetError() != ffi::NO_ERROR {} // clear flag before
+            // Readback leaves a cached framebuffer's read buffer at NONE. Select the color
+            // source explicitly whenever blitting, including persistent DMA-BUF targets.
+            self.gl
+                .ReadBuffer(if matches!(src_target.0, GlesTargetInternal::Surface { .. }) {
+                    ffi::BACK
+                } else {
+                    ffi::COLOR_ATTACHMENT0
+                });
             self.gl.BlitFramebuffer(
                 src.loc.x,
                 src.loc.y,
@@ -1922,6 +1977,12 @@ impl Blit for GlesRenderer {
             Err(GlesError::BlitError)
         } else {
             if let Some(sync_point) = self.export_sync_point() {
+                #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+                {
+                    let mut reads = super::utils::buffer_read::BufferReadSet::default();
+                    reads.capture();
+                    reads.publish(&sync_point);
+                }
                 // Sync after glFlush in export_sync_point() and right before returning.
                 self.profiler.sync_gpu(&self.gl);
                 return Ok(sync_point);
@@ -1941,7 +2002,14 @@ impl Drop for GlesRenderer {
         let _guard = self.span.enter();
         unsafe {
             if self.egl.make_current().is_ok() {
+                #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+                if !self.failed_read_buffers.is_empty() {
+                    self.gl.Finish();
+                    self.failed_read_buffers.clear_completed();
+                }
                 self.gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
+                self.buffers.clear();
+                self.texture_framebuffers.clear(&self.gl);
                 self.gl.DeleteProgram(self.solid_program.program);
                 self.gl.DeleteBuffers(self.vbos.len() as i32, self.vbos.as_ptr());
 
@@ -1957,6 +2025,12 @@ impl Drop for GlesRenderer {
                 let _ = self.egl.unbind();
             } else {
                 self.profiler.cleanup(None);
+                #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+                if !self.failed_read_buffers.is_empty() {
+                    // A permanently lost context cannot prove that GPU reads completed.
+                    // Keep their release points unsignalled instead of releasing too early.
+                    std::mem::forget(std::mem::take(&mut self.failed_read_buffers));
+                }
             }
 
             if let Some(gl_debug_ptr) = self.gl_debug_span.take() {
@@ -2020,6 +2094,31 @@ impl GlesRenderer {
         self.profiler.sync_gpu(&self.gl);
 
         Ok(result)
+    }
+
+    /// Run custom code with a reusable empty framebuffer bound and GPU profiling.
+    ///
+    /// The framebuffer belongs to this renderer's EGL context, including when contexts share
+    /// textures. The callback may attach a texture to `COLOR_ATTACHMENT0` and replace it between
+    /// passes. It must not delete the framebuffer or change its other attachments. On return,
+    /// the color attachment is detached and the default framebuffer is bound. Other GL state
+    /// has the same requirements as [`with_context`](Self::with_context).
+    pub fn with_profiled_framebuffer<F, R>(&mut self, location: SpanLocation, func: F) -> Result<R, GlesError>
+    where
+        F: FnOnce(&ffi::Gles2) -> R,
+    {
+        unsafe { self.egl.make_current()? };
+        let framebuffer = self.texture_framebuffers.scratch(&self.gl);
+        self.with_profiled_context(location, |gl| unsafe {
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, framebuffer.fbo);
+            let result = func(gl);
+            // A scratch FBO must not retain the last texture (potentially a large blur target)
+            // after its owner drops it, nor expose that attachment to the next callback.
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, framebuffer.fbo);
+            gl.FramebufferTexture2D(ffi::FRAMEBUFFER, ffi::COLOR_ATTACHMENT0, ffi::TEXTURE_2D, 0, 0);
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
+            result
+        })
     }
 
     /// Compile a custom pixel shader for rendering with [`GlesFrame::render_pixel_shader_to`].
@@ -2231,6 +2330,61 @@ impl GlesFrame<'_, '_> {
         Ok(func(&self.renderer.gl))
     }
 
+    /// Runs custom framebuffer capture code with a reusable empty draw framebuffer.
+    ///
+    /// The current frame remains bound for reading, with its color buffer selected, and
+    /// scissoring is disabled. The callback may attach textures to `COLOR_ATTACHMENT0` of
+    /// `DRAW_FRAMEBUFFER`; it must not delete the framebuffer, change its other attachments,
+    /// or change the read framebuffer binding. Other GL state follows the requirements of
+    /// [`with_context`](Self::with_context).
+    ///
+    /// On return, including a callback error, the color attachment is detached and the
+    /// previous draw framebuffer, read buffer selection, and scissor enable state are restored.
+    /// No flush or synchronization fence is issued: these commands remain part of this frame.
+    /// Requires OpenGL ES 3.0.
+    pub fn with_scratch_draw_framebuffer<F, R>(&mut self, func: F) -> Result<R, GlesError>
+    where
+        F: FnOnce(&ffi::Gles2) -> R,
+    {
+        if self.renderer.gl_version < version::GLES_3_0 {
+            return Err(GlesError::GLVersionNotSupported(version::GLES_3_0));
+        }
+        let gl = &self.renderer.gl;
+        let framebuffer = self.renderer.texture_framebuffers.scratch(gl);
+        unsafe {
+            let mut draw_framebuffer = 0;
+            let mut read_buffer = 0;
+            gl.GetIntegerv(ffi::DRAW_FRAMEBUFFER_BINDING, &mut draw_framebuffer);
+            gl.GetIntegerv(ffi::READ_BUFFER, &mut read_buffer);
+            let scissor = gl.IsEnabled(ffi::SCISSOR_TEST);
+            gl.Disable(ffi::SCISSOR_TEST);
+            // Readback can leave a persistent source framebuffer's read buffer at NONE.
+            gl.ReadBuffer(if matches!(self.target.0, GlesTargetInternal::Surface { .. }) {
+                ffi::BACK
+            } else {
+                ffi::COLOR_ATTACHMENT0
+            });
+            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, framebuffer.fbo);
+            let result = func(gl);
+            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, framebuffer.fbo);
+            gl.FramebufferTexture2D(
+                ffi::DRAW_FRAMEBUFFER,
+                ffi::COLOR_ATTACHMENT0,
+                ffi::TEXTURE_2D,
+                0,
+                0,
+            );
+            gl.BindFramebuffer(ffi::DRAW_FRAMEBUFFER, draw_framebuffer as u32);
+            gl.ReadBuffer(read_buffer as u32);
+            if scissor == ffi::TRUE {
+                gl.Enable(ffi::SCISSOR_TEST);
+            } else {
+                gl.Disable(ffi::SCISSOR_TEST);
+            }
+            Ok(result)
+        }
+    }
+
     /// Run custom code in the GL context with GPU profiling.
     ///
     /// Calls [`with_context()`](Self::with_context) inside
@@ -2355,6 +2509,8 @@ impl Renderer for GlesRenderer {
             size: output_size,
             tex_program_override,
             finished: AtomicBool::new(false),
+            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+            read_buffers: Default::default(),
 
             span,
 
@@ -2583,12 +2739,34 @@ impl Frame for GlesFrame<'_, '_> {
 impl GlesFrame<'_, '_> {
     #[profiling::function]
     fn finish_internal(&mut self) -> Result<SyncPoint, GlesError> {
-        let _guard = self.span.enter();
+        let _guard = self.span.clone().entered();
 
         if self.finished.swap(true, Ordering::SeqCst) {
             return Ok(SyncPoint::signaled());
         }
 
+        let result = self.finish_rendering();
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        if !self.read_buffers.is_empty() {
+            match &result {
+                Ok(sync) => self.read_buffers.publish(sync),
+                Err(_) => unsafe {
+                    // Commands may already have been queued when cleanup/finish fails.
+                    // Complete this context's reads before releasing any captured buffer.
+                    if self.renderer.egl.make_current().is_ok() {
+                        self.renderer.gl.Finish();
+                        self.read_buffers.clear_completed();
+                    } else {
+                        // Retry on the next renderer cleanup if context activation recovers.
+                        self.renderer.failed_read_buffers.append(&mut self.read_buffers);
+                    }
+                },
+            }
+        }
+        result
+    }
+
+    fn finish_rendering(&mut self) -> Result<SyncPoint, GlesError> {
         let finish_gpu_span = self
             .renderer
             .profiler
@@ -2598,10 +2776,13 @@ impl GlesFrame<'_, '_> {
             self.renderer.gl.Disable(ffi::BLEND);
         }
 
-        if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0
-            && self.renderer.capabilities.contains(&Capability::Fencing)
-        {
-            sync_lock.update_write(&self.renderer.gl);
+        if let GlesTargetInternal::Texture { sync_lock, .. } = &mut self.target.0 {
+            if self.renderer.capabilities.contains(&Capability::Fencing) {
+                sync_lock.update_write(&self.renderer.gl, self.renderer.egl.command_stream_id());
+            } else if self.renderer.egl.is_shared() {
+                // Exporting a completion fence does not synchronize shared texture readers.
+                unsafe { self.renderer.gl.Finish() };
+            }
         }
 
         // delayed destruction until the next frame rendering.
@@ -3008,6 +3189,9 @@ impl GlesFrame<'_, '_> {
             return Ok(());
         }
 
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        self.read_buffers.capture();
+
         //apply output transformation
         matrix = self.current_projection * matrix;
 
@@ -3034,7 +3218,7 @@ impl GlesFrame<'_, '_> {
         let gl = &self.renderer.gl;
         let sync_lock = tex.0.sync.read().unwrap();
         unsafe {
-            sync_lock.wait_for_upload(gl);
+            sync_lock.wait_for_upload(gl, self.renderer.egl.command_stream_id());
             let scope = self
                 .renderer
                 .profiler
@@ -3151,7 +3335,7 @@ impl GlesFrame<'_, '_> {
             drop(scope);
 
             if self.renderer.capabilities.contains(&Capability::Fencing) {
-                sync_lock.update_read(gl);
+                sync_lock.update_read(gl, self.renderer.egl.command_stream_id());
             } else if self.renderer.egl.is_shared() {
                 gl.Finish();
             };
@@ -3226,6 +3410,9 @@ impl GlesFrame<'_, '_> {
 
         // dest position and scale
         matrix *= Mat3::from_translation(Vec2::new(dest.loc.x as f32, dest.loc.y as f32));
+
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        self.read_buffers.capture();
 
         //apply output transformation
         matrix = self.current_projection * matrix;

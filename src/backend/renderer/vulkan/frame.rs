@@ -7,9 +7,9 @@ use glam::{Mat3, Vec2};
 use tracing::warn;
 
 use super::{
-    CleanupItem, ColorBlendParams, PARAMS_FLOATS, PushConstants, VulkanError, VulkanRenderer, VulkanTexture,
-    color_subresource_range, foreign_barrier, image_barrier, target_dmabuf_fds, target_transfer_state,
-    texture::TargetInner, transfer_prepare, transfer_restore,
+    CleanupItem, ColorBlendParams, PARAMS_FLOATS, ParamsRing, PushConstants, VulkanError, VulkanRenderer,
+    VulkanTexture, color_subresource_range, foreign_barrier, image_barrier, target_dmabuf_fds,
+    target_transfer_state, texture::TargetInner, transfer_prepare, transfer_restore,
 };
 use crate::utils::user_data::UserDataMap;
 use crate::{
@@ -21,6 +21,10 @@ use crate::{
 };
 
 use super::VulkanTarget;
+
+#[cfg(test)]
+#[path = "params_ring_tests.rs"]
+mod params_ring_tests;
 
 /// A rendering frame of the [`VulkanRenderer`].
 pub struct VulkanFrame<'frame, 'buffer> {
@@ -57,19 +61,8 @@ pub struct VulkanFrame<'frame, 'buffer> {
     /// Transient descriptor sets of this frame, freed once the submission completes.
     transient_descriptor_sets: Vec<(vk::DescriptorPool, vk::DescriptorSet)>,
     finished: AtomicBool,
-}
-
-/// Host-visible uniform buffer suballocated into per-draw parameter slots.
-struct ParamsRing {
-    buffer: vk::Buffer,
-    memory: vk::DeviceMemory,
-    ptr: *mut u8,
-    ds_pool: vk::DescriptorPool,
-    ds: vk::DescriptorSet,
-    /// Ring capacity in bytes.
-    capacity: u32,
-    /// Bytes used (next write starts at the aligned offset after this).
-    used: u32,
+    #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+    read_buffers: crate::backend::renderer::utils::buffer_read::BufferReadSet,
 }
 
 impl std::fmt::Debug for VulkanFrame<'_, '_> {
@@ -160,6 +153,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             params_bound_layout: None,
             transient_descriptor_sets: Vec::new(),
             finished: AtomicBool::new(false),
+            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+            read_buffers: Default::default(),
         })
     }
 
@@ -267,6 +262,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                     0,
                     pc.as_bytes(),
                 );
+                #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+                self.read_buffers.capture();
                 raw.cmd_draw(self.cb, 4, 1, 0, 0);
             }
         }
@@ -404,6 +401,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                     0,
                     pc.as_bytes(),
                 );
+                #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+                self.read_buffers.capture();
                 raw.cmd_draw(self.cb, 4, 1, 0, 0);
             }
         }
@@ -414,7 +413,6 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
     /// Writes a parameter block into the ring and binds it at set 1 of the given pipeline
     /// layout for subsequent draws.
     fn bind_params_raw(&mut self, raw: &[u8], layout: vk::PipelineLayout) -> Result<(), VulkanError> {
-        const RING_SIZE: u32 = 64 * 1024;
         assert!(raw.len() as u32 <= super::PARAMS_RANGE);
 
         let align = self.renderer.params_align;
@@ -426,43 +424,7 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
             if let Some(old) = self.params_ring.take() {
                 self.retired_params_rings.push(old);
             }
-            let (buffer, memory, ptr) = self
-                .renderer
-                .create_host_buffer(u64::from(RING_SIZE), vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-            let (ds_pool, ds) = match self
-                .renderer
-                .allocate_descriptor_set(self.renderer.params_ds_layout)
-            {
-                Ok(res) => res,
-                Err(err) => {
-                    let raw_device = &self.renderer.device().raw;
-                    unsafe {
-                        raw_device.free_memory(memory, None);
-                        raw_device.destroy_buffer(buffer, None);
-                    }
-                    return Err(err);
-                }
-            };
-            let buffer_info = [vk::DescriptorBufferInfo::default()
-                .buffer(buffer)
-                .offset(0)
-                .range(u64::from(super::PARAMS_RANGE))];
-            let write = vk::WriteDescriptorSet::default()
-                .dst_set(ds)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC)
-                .buffer_info(&buffer_info);
-            unsafe { self.renderer.device().raw.update_descriptor_sets(&[write], &[]) };
-
-            self.params_ring = Some(ParamsRing {
-                buffer,
-                memory,
-                ptr: ptr as *mut u8,
-                ds_pool,
-                ds,
-                capacity: RING_SIZE,
-                used: 0,
-            });
+            self.params_ring = Some(self.renderer.acquire_params_ring()?);
         }
 
         let ring = self.params_ring.as_mut().unwrap();
@@ -533,6 +495,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                     0,
                     pc.as_bytes(),
                 );
+                #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+                self.read_buffers.capture();
                 raw.cmd_draw(self.cb, 4, 1, 0, 0);
             }
         }
@@ -604,7 +568,8 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
         let mut tex_mat = build_texture_mat(src, dest, tex_size, transform);
         if texture.0.y_inverted {
-            tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0]) * tex_mat;
+            // UVs are normalized. Reflect about the center so v maps to 1 - v.
+            tex_mat = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0]) * tex_mat;
         }
 
         // A custom texture program replaces the entire built-in draw path.
@@ -651,14 +616,16 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
 
         // Split the damage into opaque and non-opaque regions to disable blending where
         // possible, mirroring the GLES renderer.
-        let mut opaque_damage: Vec<Rectangle<i32, Physical>> = Vec::new();
-        let mut non_opaque_damage: Vec<Rectangle<i32, Physical>> = Vec::new();
+        let mut opaque_damage = std::mem::take(&mut self.renderer.opaque_damage);
+        let mut non_opaque_damage = std::mem::take(&mut self.renderer.non_opaque_damage);
+        opaque_damage.clear();
+        non_opaque_damage.clear();
 
         let is_implicit_opaque = !texture.0.has_alpha && alpha == 1f32;
-        if is_implicit_opaque {
-            opaque_damage.extend_from_slice(damage);
+        let (opaque_rects, non_opaque_rects) = if is_implicit_opaque {
+            (damage, &[][..])
         } else if alpha != 1f32 || opaque_regions.is_empty() {
-            non_opaque_damage.extend_from_slice(damage);
+            (&[][..], damage)
         } else {
             non_opaque_damage.extend_from_slice(damage);
             opaque_damage.extend_from_slice(damage);
@@ -666,31 +633,37 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                 Rectangle::subtract_rects_many_in_place(non_opaque_damage, opaque_regions.iter().copied());
             opaque_damage =
                 Rectangle::subtract_rects_many_in_place(opaque_damage, non_opaque_damage.iter().copied());
-        }
+            (opaque_damage.as_slice(), non_opaque_damage.as_slice())
+        };
 
-        let format = self.target.vk_format();
-        let raw = self.renderer.device().raw.clone();
-        for (blend, damage) in [(true, &non_opaque_damage), (false, &opaque_damage)] {
-            if damage.is_empty() {
-                continue;
+        let result = (|| {
+            let format = self.target.vk_format();
+            let raw = self.renderer.device().raw.clone();
+            for (blend, damage) in [(true, non_opaque_rects), (false, opaque_rects)] {
+                if damage.is_empty() {
+                    continue;
+                }
+                let pipeline = self.renderer.get_pipeline(format, false, blend)?;
+                self.bind_pipeline(pipeline);
+                unsafe {
+                    raw.cmd_bind_descriptor_sets(
+                        self.cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.renderer.pipeline_layout,
+                        0,
+                        &[ds],
+                        &[],
+                    );
+                }
+                // Texture vertices are in dest-local coordinates.
+                self.draw_rects(&pc, dest, Point::default(), damage);
             }
-            let pipeline = self.renderer.get_pipeline(format, false, blend)?;
-            self.bind_pipeline(pipeline);
-            unsafe {
-                raw.cmd_bind_descriptor_sets(
-                    self.cb,
-                    vk::PipelineBindPoint::GRAPHICS,
-                    self.renderer.pipeline_layout,
-                    0,
-                    &[ds],
-                    &[],
-                );
-            }
-            // Texture vertices are in dest-local coordinates.
-            self.draw_rects(&pc, dest, Point::default(), damage);
-        }
 
-        Ok(())
+            Ok(())
+        })();
+        self.renderer.opaque_damage = opaque_damage;
+        self.renderer.non_opaque_damage = non_opaque_damage;
+        result
     }
 
     fn finish_internal(&mut self) -> Result<SyncPoint, VulkanError> {
@@ -874,19 +847,16 @@ impl<'frame, 'buffer> VulkanFrame<'frame, 'buffer> {
                 .device()
                 .defer_destroy(point, vec![CleanupItem::DescriptorSet(pool, ds)]);
         }
-        // Retire the parameter rings once the submission completes.
+        // Keep a bounded pool of mapped rings. They cannot be written again until this
+        // submission completes, including rings filled earlier in the same frame.
         for ring in self.retired_params_rings.drain(..).chain(self.params_ring.take()) {
-            self.renderer.device().defer_destroy(
-                point,
-                vec![
-                    CleanupItem::Buffer(ring.buffer),
-                    CleanupItem::Memory(ring.memory),
-                    CleanupItem::DescriptorSet(ring.ds_pool, ring.ds),
-                ],
-            );
+            self.renderer.recycle_params_ring(point, ring);
         }
 
-        Ok(SyncPoint::from(fence))
+        let sync = SyncPoint::from(fence);
+        #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+        self.read_buffers.publish(&sync);
+        Ok(sync)
     }
 }
 
@@ -958,6 +928,20 @@ impl Drop for VulkanFrame<'_, '_> {
             if let Err(err) = self.finish_internal() {
                 warn!(?err, "Error dropping unfinished vulkan frame");
             }
+        }
+
+        // finish_internal marks the frame finished before recording/submitting can fail.
+        // Successful submissions have drained these resources already. Retire leftovers
+        // conservatively after the last successful submission instead of leaking them or
+        // returning failed-frame storage to the reuse pool.
+        let point = self.renderer.timeline_point;
+        for ring in self.retired_params_rings.drain(..).chain(self.params_ring.take()) {
+            ring.defer_destroy(self.renderer.device(), point);
+        }
+        for (pool, ds) in self.transient_descriptor_sets.drain(..) {
+            self.renderer
+                .device()
+                .defer_destroy(point, vec![CleanupItem::DescriptorSet(pool, ds)]);
         }
     }
 }
@@ -1117,6 +1101,8 @@ impl VulkanFrame<'_, '_> {
                         z: 1,
                     },
                 ]);
+            #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+            self.read_buffers.capture();
             raw.cmd_blit_image(
                 self.cb,
                 src_image,
@@ -1433,6 +1419,8 @@ impl VulkanFrame<'_, '_> {
                     0,
                     pc.as_bytes(),
                 );
+                #[cfg(all(feature = "wayland_frontend", feature = "backend_drm"))]
+                self.read_buffers.capture();
                 raw.cmd_draw(self.cb, 4, 1, 0, 0);
 
                 raw.cmd_end_rendering(self.cb);
