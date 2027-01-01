@@ -802,7 +802,9 @@ impl GlesRenderer {
             // A temporarily unavailable context may have prevented an earlier frame from
             // publishing completion. Recover those retained references on the next cleanup.
             unsafe {
-                self.egl.make_current()?;
+                if !self.egl.is_current() {
+                    self.egl.make_current()?;
+                }
                 self.gl.Finish();
             }
             self.failed_read_buffers.clear_completed();
@@ -2753,7 +2755,7 @@ impl GlesFrame<'_, '_> {
                 Err(_) => unsafe {
                     // Commands may already have been queued when cleanup/finish fails.
                     // Complete this context's reads before releasing any captured buffer.
-                    if self.renderer.egl.make_current().is_ok() {
+                    if self.renderer.egl.is_current() || self.renderer.egl.make_current().is_ok() {
                         self.renderer.gl.Finish();
                         self.read_buffers.clear_completed();
                     } else {

@@ -106,7 +106,11 @@ impl GlesFramebufferCache {
         self.entries.retain(|(identity, _)| identity.strong_count() != 0);
         // Preserve the idle-GPU behavior: don't make the context current for an empty queue.
         if !self.deleted.borrow().is_empty() {
-            unsafe { egl.make_current()? };
+            // Frame cleanup can run just before swap_buffers. A surfaceless bind
+            // would detach the window even when this context is already current.
+            if !egl.is_current() {
+                unsafe { egl.make_current()? };
+            }
             self.drain(gl);
         }
         Ok(())
