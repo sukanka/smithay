@@ -1531,6 +1531,8 @@ where
     retained_framebuffers: RetainedFramebufferCache<F::Framebuffer>,
 
     current_frame: CompositorFrameState<A, F>,
+    keep_previous_frame_buffer: bool,
+    previous_primary_slot: Option<Arc<Slot<A::Buffer>>>,
     pending_frame: Option<PendingFrame<A, F, U>>,
     queued_frame: Option<QueuedFrame<A, F, U>>,
     next_frame: Option<PreparedFrame<A, F>>,
@@ -1748,6 +1750,8 @@ where
                         reset_pending: true,
                         signaled_fence,
                         current_frame,
+                        keep_previous_frame_buffer: false,
+                        previous_primary_slot: None,
                         pending_frame: None,
                         queued_frame: None,
                         next_frame: None,
@@ -1947,6 +1951,8 @@ where
             reset_pending: true,
             signaled_fence,
             current_frame,
+            keep_previous_frame_buffer: false,
+            previous_primary_slot: None,
             pending_frame: None,
             queued_frame: None,
             next_frame: None,
@@ -3109,7 +3115,7 @@ where
                 Err(err) => {
                     // Rendering failed at some point, reset the buffers
                     // as we probably now have some half drawn buffer
-                    self.swapchain.reset_buffers();
+                    self.reset_primary_buffers();
                     return Err(RenderFrameError::from(err));
                 }
             }
@@ -3332,6 +3338,7 @@ where
         let res = self.handle_flip(&mut prepared_frame, flip);
 
         if res.is_ok() {
+            self.retain_previous_primary();
             self.queued_frame = None;
             self.pending_frame = None;
             self.current_frame = prepared_frame.frame;
@@ -3377,6 +3384,7 @@ where
                     .is_ok_and(|info| info.mode().is_none())
         };
         if disabled {
+            self.previous_primary_slot = None;
             PreparedFrame::discard_after_disable(
                 &mut self.current_frame,
                 &mut self.pending_frame,
@@ -3551,6 +3559,7 @@ where
         let PendingFrame {
             mut frame, user_data, ..
         } = self.pending_frame.take()?;
+        self.retain_previous_primary();
         std::mem::swap(&mut frame, &mut self.current_frame);
         self.update_post_blend_draining();
         let submission = if self.queued_frame.is_some() {
@@ -3561,9 +3570,46 @@ where
         Some((user_data, submission))
     }
 
+    fn retain_previous_primary(&mut self) {
+        if !self.keep_previous_frame_buffer {
+            return;
+        }
+
+        // A blocking commit can replace a frame whose flip event is still pending.
+        let previous = self
+            .pending_frame
+            .as_ref()
+            .map_or(&self.current_frame, |p| &p.frame);
+        // A cursor-only flip can leave the primary marked as skipped but still on screen.
+        self.previous_primary_slot =
+            previous
+                .plane_buffer(self.surface.plane())
+                .and_then(|buffer| match &buffer.buffer {
+                    ScanoutBuffer::Swapchain(slot) => Some(slot.clone()),
+                    _ => None,
+                });
+    }
+
+    /// Keep the previous primary swapchain buffer until the next completed flip.
+    ///
+    /// This works around drivers that report completion before scanout has finished reading
+    /// the old buffer. It typically requires one extra buffer and more damage to redraw.
+    /// Disabled by default. Direct scanout buffers are unaffected.
+    pub fn set_keep_previous_frame_buffer(&mut self, keep: bool) {
+        self.keep_previous_frame_buffer = keep;
+        if !keep {
+            self.previous_primary_slot = None;
+        }
+    }
+
+    fn reset_primary_buffers(&mut self) {
+        self.previous_primary_slot = None;
+        self.swapchain.reset_buffers();
+    }
+
     /// Reset the underlying buffers
     pub fn reset_buffers(&mut self) {
-        self.swapchain.reset_buffers();
+        self.reset_primary_buffers();
         if let Some(cursor_state) = self.cursor_state.as_mut() {
             cursor_state.buffer_cache.clear();
         }
@@ -4114,7 +4160,7 @@ where
     pub fn set_debug_flags(&mut self, flags: DebugFlags) {
         if self.debug_flags != flags {
             self.debug_flags = flags;
-            self.swapchain.reset_buffers();
+            self.reset_primary_buffers();
         }
     }
 
@@ -4156,6 +4202,7 @@ where
         )
         .map_err(|(_, err)| err)?;
 
+        self.previous_primary_slot = None;
         self.swapchain = swapchain;
         self.primary_is_opaque = is_oapque;
 
@@ -5649,6 +5696,7 @@ where
         self.plane_damage_cache.get_mut().clear();
         self.retained_framebuffers.entries.clear();
         self.forget_failed_planes();
+        self.previous_primary_slot = None;
 
         PreparedFrame::discard_after_disable(
             &mut self.current_frame,
